@@ -11,3 +11,6 @@ adb install -r "app/build/outputs/apk/$variant/app-$variant.apk"
 # ModelStore.prepare runs in the target app, exercising download and SHA-256
 # verification without run-as or debuggable privileges.
 ./gradlew --no-daemon -PpitchlineEmulator -PpitchlineTestBuildType="$variant" ":app:connected${task_variant}AndroidTest"
+
+# Keep hardware and runtime measurements in the workflow log.
+adb logcat -d -s PitchlineBenchmark:I "*:S"

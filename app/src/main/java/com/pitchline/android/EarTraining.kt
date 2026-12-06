@@ -53,13 +53,26 @@ fun practiceSeed(editor: EditorState, region: PracticeRegion): PracticeSeed {
     val last = (region.end / step).toInt()
     val segment = editor.project.history.notes.asSequence().filter { it.end > first - 12 && it.start <= last + 20 }
         .take(6).map { EarTone(it.center.roundToInt().toFloat(), ((it.end - it.start) * step).coerceIn(0.18, 0.65)) }.toList()
+    val score = editor.comparison.tracks.firstOrNull { it.role == TrackRole.MIDI && it.id == editor.comparison.correctMelodyId }
+    val verified = score?.let { track ->
+        val data = editor.trackAnalyses[track.id] ?: return@let emptyList()
+        val clock = track.sync(editor.project.analysisKey)
+        val clip = data.hop.toDouble() / track.info.rate
+        val begin = (clock.audioTime((region.start - 0.12).coerceAtLeast(0.0)) / clip).toInt().coerceIn(0, data.f0.size)
+        val end = (clock.audioTime(minOf(editor.project.info.seconds, region.end + 0.20, region.start + 8.0)) / clip)
+            .toInt().coerceIn(begin, data.f0.size)
+        val notes = data.copy(f0 = data.f0.copyOfRange(begin, end))
+        segment(notes).take(6).map {
+            EarTone((it.center - (clock.confirmedKeyCents ?: 0) / 100f).roundToInt().toFloat(), ((it.end - it.start) * clip).coerceIn(0.18, 0.65))
+        }
+    }.orEmpty()
     val hz = editor.analysis.pitchAt((region.start + region.end) / 2, editor.project.info.rate)
-    val melody = segment.ifEmpty { listOf(EarTone(if (hz > 0) midi(hz).roundToInt().toFloat() else 60f)) }
+    val melody = verified.ifEmpty { segment.ifEmpty { listOf(EarTone(if (hz > 0) midi(hz).roundToInt().toFloat() else 60f)) } }
     val exercise = when (region.type) {
         PracticeFinding.EARLY, PracticeFinding.LATE, PracticeFinding.RHYTHM -> EarExercise.RHYTHM
         PracticeFinding.SHARP, PracticeFinding.FLAT, PracticeFinding.UNSTEADY -> EarExercise.TUNING
         PracticeFinding.JUMP, PracticeFinding.LANDING -> EarExercise.INTERVAL
-        PracticeFinding.LEVEL -> EarExercise.MEMORY
+        PracticeFinding.LEVEL, PracticeFinding.TIMBRE -> EarExercise.MEMORY
     }
     return PracticeSeed("${editor.project.name}  ${timeLabel(region.start, true)}", exercise, melody, editor.project.id)
 }

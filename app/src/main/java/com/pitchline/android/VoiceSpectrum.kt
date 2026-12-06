@@ -1,6 +1,8 @@
 package com.pitchline.android
 
 import java.io.File
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -166,4 +168,50 @@ private fun estimateFormants(input: FloatArray, channels: Int, rate: Int): List<
         estimates += peak * resolution
     }
     return estimates
+}
+
+suspend fun toneFindings(
+    referenceFile: File, referenceInfo: AudioInfo, reference: Analysis, takeFile: File, track: VocalTrack,
+    take: Analysis, sync: VocalSync,
+): List<PracticeRegion> {
+    val confidence = sync.confidence ?: if (sync != VocalSync()) 0.6f else 0f
+    if (confidence < 0.42f) return emptyList()
+    val context = currentCoroutineContext()
+    val regions = ArrayList<PracticeRegion>()
+    val gap = maxOf(0.25, referenceInfo.seconds / 90)
+    var time = 0.12
+    var prior = -1.0
+    while (time + 0.12 < referenceInfo.seconds && regions.size < 24) {
+        context.ensureActive()
+        val before = time - 0.10
+        val after = time + 0.10
+        val takeBefore = sync.pitchTime(before)
+        val takeAfter = sync.pitchTime(after)
+        fun steady(pitch: Analysis, info: AudioInfo, a: Double, b: Double): Float? {
+            val x = pitch.pitchAt(a, info.rate)
+            val y = pitch.pitchAt(b, info.rate)
+            val p = (a * info.rate / pitch.hop).roundToInt()
+            val q = (b * info.rate / pitch.hop).roundToInt()
+            return if (x > 0f && y > 0f && abs(midi(x) - midi(y)) < 0.50f &&
+                minOf(pitch.confidence.getOrElse(p) { 0f }, pitch.confidence.getOrElse(q) { 0f }) >= 0.80f) x else null
+        }
+        val a = steady(reference, referenceInfo, before, after)
+        val b = steady(take, track.info, takeBefore, takeAfter)
+        if (a != null && b != null && abs(midi(a) - midi(b) + (sync.confirmedKeyCents ?: 0) / 100f) < 0.65f && time - prior >= 0.65) {
+            val refA = analyzeSpectrum(referenceFile, referenceInfo, reference, before)?.centroidHz
+            val refB = analyzeSpectrum(referenceFile, referenceInfo, reference, after)?.centroidHz
+            val takeA = analyzeSpectrum(takeFile, track.info, take, takeBefore)?.centroidHz
+            val takeB = analyzeSpectrum(takeFile, track.info, take, takeAfter)?.centroidHz
+            if (refA != null && refB != null && takeA != null && takeB != null && refA > 0 && takeA > 0) {
+                val referenceDelta = refB / refA - 1
+                val takeDelta = takeB / takeA - 1
+                if (abs(referenceDelta) < 0.20 && abs(takeDelta) > 0.36 && abs(takeDelta - referenceDelta) > 0.4) {
+                    regions += PracticeRegion(before, after, PracticeFinding.TIMBRE, 100 * takeDelta, confidence * 0.65f)
+                    prior = time
+                }
+            }
+        }
+        time += gap
+    }
+    return regions
 }

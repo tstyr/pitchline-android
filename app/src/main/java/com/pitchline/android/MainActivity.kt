@@ -659,7 +659,7 @@ private fun Transport(
             Mono("  /  ${timeLabel(project.info.seconds)}", color = dim, size = 11)
             Spacer(Modifier.weight(1f))
             if (session.studioMode == StudioMode.COMPARISON) {
-                ComparisonListen.entries.forEach { source ->
+                ComparisonListen.entries.filter { it != ComparisonListen.ALTERNATE }.forEach { source ->
                     val label = if (source == ComparisonListen.TAKE) "B 録音" else source.label
                     SmallAction(label, enabled && (source != ComparisonListen.TAKE || session.selectedTrack != null),
                         session.comparisonListen == source, minHeight = 26) { model.listenToComparison(source) }
@@ -678,6 +678,11 @@ private fun Transport(
                 if (session.playing) "停止" else "再生", enabled || session.playing, primary = true, onClick = model::togglePlay)
             TransportButton(TransportIcon.LOOP, "範囲ループ", enabled, session.looping, onClick = model::toggleLoop)
             if (session.studioMode == StudioMode.COMPARISON) {
+                SmallAction("A/B 交互", enabled && session.selectedTrack != null,
+                    session.comparisonListen == ComparisonListen.ALTERNATE, description = "区間ごとにAとBを交互再生") {
+                    model.listenToComparison(if (session.comparisonListen == ComparisonListen.ALTERNATE) ComparisonListen.MIX
+                        else ComparisonListen.ALTERNATE)
+                }
                 SmallAction("${session.comparisonSpeed.toString().removeSuffix(".0")}×", enabled,
                     description = "比較再生速度", click = model::cycleComparisonSpeed)
             }

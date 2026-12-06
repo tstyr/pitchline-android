@@ -212,6 +212,9 @@ fun RecordingRows(
                 Text("目標からの揺れ ${recording.pitchVariationCents.roundToInt()} cent  ·  音量の揺れ ${"%.1f".format(recording.levelVariationDb)} dB",
                     style = MaterialTheme.typography.bodySmall)
             }
+            recording.timbreVariationHz?.let {
+                Text("スペクトル重心の揺れ ${it.roundToInt()} Hz", style = MaterialTheme.typography.bodySmall)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 TextButton(onClick = {
                     val same = listening == recording.id

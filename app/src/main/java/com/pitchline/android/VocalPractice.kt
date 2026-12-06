@@ -64,6 +64,7 @@ data class PracticeRecording(
     val id: String, val exercise: VocalExercise, val added: Long, val seconds: Double,
     val medianErrorCents: Float?, val voicedSeconds: Double, val pitchVariationCents: Float?,
     val levelVariationDb: Float?, val lowMidi: Int, val highMidi: Int,
+    val timbreVariationHz: Float? = null,
 ) {
     val label get() = "${exercise.label} ${java.text.DateFormat.getDateTimeInstance(
         java.text.DateFormat.SHORT, java.text.DateFormat.SHORT).format(java.util.Date(added))}"
@@ -199,6 +200,7 @@ class VocalPracticeModel(private val app: Application) : AndroidViewModel(app) {
         val bytes = ByteBuffer.allocate(2 * RECORD_BLOCK).order(ByteOrder.LITTLE_ENDIAN)
         val errors = ArrayList<Float>()
         val levels = ArrayList<Float>()
+        val spectralCenters = ArrayList<Float>()
         var frames = 0
         var filled = 0
         var complete = false
@@ -237,6 +239,17 @@ class VocalPracticeModel(private val app: Application) : AndroidViewModel(app) {
                         errors += (current - target) * 100
                         val energy = window.sumOf { it.toDouble() * it } / window.size
                         levels += (10 * kotlin.math.log10(energy.coerceAtLeast(1e-10))).toFloat()
+                        if (settings.exercise == VocalExercise.CONSISTENCY && errors.size % 4 == 0) {
+                            val bins = NativeDsp.magnitudeSpectrum(window, 1)
+                            var weighted = 0.0
+                            var energySum = 0.0
+                            for (i in 1 until bins.size) {
+                                val power = bins[i].toDouble() * bins[i]
+                                weighted += power * i
+                                energySum += power
+                            }
+                            if (energySum > 0) spectralCenters += (weighted / energySum * RECORD_RATE / (2 * bins.lastIndex)).toFloat()
+                        }
                     }
                     mutable.update { it.copy(elapsed = frames.toDouble() / RECORD_RATE, target = target, pitch = current,
                         trace = it.trace + PitchTrace(t, current)) }
@@ -252,7 +265,7 @@ class VocalPracticeModel(private val app: Application) : AndroidViewModel(app) {
             val sorted = errors.map(::abs).sorted()
             val record = PracticeRecording(id, settings.exercise, System.currentTimeMillis(), frames.toDouble() / RECORD_RATE,
                 sorted.getOrNull(sorted.size / 2), errors.size * RECORD_BLOCK.toDouble() / RECORD_RATE,
-                variation(errors), variation(levels), settings.low, settings.high)
+                variation(errors), variation(levels), settings.low, settings.high, variation(spectralCenters))
             check(temporary.renameTo(final)) { "録音を保存できません" }
             store.save(record)
             complete = true

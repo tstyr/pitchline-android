@@ -12,6 +12,17 @@ class EditingTest {
         if (i in 87..108) 0f else frequency(57 + 0.7f * sin(i * 2 * PI * 5.0 * 0.012).toFloat())
     }, FloatArray(200) { 0.98f }, FloatArray(100), 120f)
 
+    @Test fun shortVoicingDropoutKeepsOneNoteWithoutFillingTheOriginalF0() {
+        val hz = FloatArray(75) { 220f }
+        hz[32] = 0f
+        hz[33] = 0f
+        val analysis = Analysis(480, hz, FloatArray(hz.size) { 0.95f }, floatArrayOf(0.6f), 0f)
+        val note = segment(analysis).single()
+        assertEquals(0, note.start)
+        assertEquals(75, note.end)
+        assertEquals(0f, analysis.f0[32], 0f)
+    }
+
     @Test fun segmentsDetectTheBreathAndKeepTheContinuousCurve() {
         val notes = segment(analysis)
         assertEquals(listOf(0 until 87, 109 until 200), notes.map { it.start until it.end })

@@ -130,6 +130,9 @@ class DeviceAudioTest {
             assertEquals(261.63f, midi.pitchAt(0.50, info.rate), 0.1f)
             val analysis = Processing.analyze(source, info) {}
             assertEquals(261.63f, analysis.pitchAt(0.50, info.rate), 2f)
+            val acoustics = requireNotNull(analyzeSpectrum(source, info, analysis, 0.50))
+            assertTrue(acoustics.hnrDb?.let { it > 12 } == true)
+            assertTrue(acoustics.cppDb?.let { it > 0 } == true)
             val cache = SpectrogramCache()
             val tile = SpectrogramTile(0.0, 1.0, 120)
             val lane = cache.get(source, info, tile, VocalSync(), 0xff7ad7c3.toInt())

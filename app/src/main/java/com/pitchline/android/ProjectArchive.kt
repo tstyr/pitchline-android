@@ -16,7 +16,7 @@ private const val MINIMUM_FREE_SPACE = 16 * 1024 * 1024L
 private val archiveName = Regex("(?:project\\.pitchline|comparison\\.json|original\\.pcm|(?:track|vocal|backing)-[a-zA-Z0-9.-]+\\.pcm|pitch-[a-zA-Z0-9.-]+\\.bin)")
 
 suspend fun writeProjectArchive(directory: File, output: OutputStream, progress: Progress) {
-    val files = directory.listFiles().orEmpty().filter { it.isFile && archiveName.matches(it.name) }.sortedBy(File::name)
+    val files = directory.listFiles().orEmpty().filter { it.isFile && archiveName.matches(it.name) }.sortedBy { it.name }
     check(files.any { it.name == "project.pitchline" } && files.any { it.name == "original.pcm" }) { "プロジェクトファイルが不足しています" }
     val total = files.sumOf(File::length).coerceAtLeast(1)
     val context = currentCoroutineContext()

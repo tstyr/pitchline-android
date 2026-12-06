@@ -531,6 +531,17 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         SpectrogramFrame(tile, lanes)
     }
 
+    suspend fun findings(editor: EditorState, track: VocalTrack): List<PracticeRegion> = withContext(Dispatchers.Default) {
+        val analysis = editor.trackAnalyses[track.id] ?: return@withContext emptyList()
+        val project = editor.project
+        val sync = track.sync(project.analysisKey)
+        val pitch = findPracticeRegions(editor.analysis, project.info, analysis, track.info, sync)
+        val source = store.vocal(project)
+        val take = store.trackAudio(project.id, track.id)
+        val tone = withContext(Dispatchers.IO) { toneFindings(source, project.info, editor.analysis, take, track, analysis, sync) }
+        (pitch + tone).sortedBy(PracticeRegion::start)
+    }
+
     suspend fun phrase(
         editor: EditorState, track: VocalTrack?, from: Double, to: Double,
     ): PhraseReport? = withContext(Dispatchers.IO) {
@@ -711,13 +722,13 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         if (locked() || state.value.selectedTrack == id) return
         val session = state.value
         mutable.update { it.copy(selectedTrack = id) }
-        if (session.playing && session.comparisonListen == ComparisonListen.TAKE) play()
+        if (session.playing && session.comparisonListen in setOf(ComparisonListen.TAKE, ComparisonListen.ALTERNATE)) play()
     }
 
     fun listenToComparison(listen: ComparisonListen) {
         if (locked() || state.value.comparisonListen == listen) return
         val playing = state.value.playing
-        mutable.update { it.copy(comparisonListen = listen) }
+        mutable.update { it.copy(comparisonListen = listen, looping = it.looping || listen == ComparisonListen.ALTERNATE) }
         if (playing) play()
     }
 
@@ -870,7 +881,10 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         val editor = session.editor ?: return
         val selected = editor.project.history.notes.filter { it.id in editor.selected }
         val range = session.loopRange ?: selected.takeIf { it.isNotEmpty() }?.let { it.first().start until it.last().end }
-        mutable.update { it.copy(looping = !it.looping, loopRange = range) }
+        mutable.update {
+            it.copy(looping = !it.looping, loopRange = range,
+                comparisonListen = if (it.looping && it.comparisonListen == ComparisonListen.ALTERNATE) ComparisonListen.MIX else it.comparisonListen)
+        }
         if (session.playing) play()
     }
 

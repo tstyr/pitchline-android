@@ -269,7 +269,7 @@ private suspend fun contourWarp(
 enum class PracticeFinding(val label: String) {
     SHARP("音程が高い"), FLAT("音程が低い"), LATE("歌い出しが遅い"), EARLY("歌い出しが早い"),
     UNSTEADY("持続音の揺れが大きい"), JUMP("跳躍時の音程差"), LANDING("音程への着地が遅い"),
-    LEVEL("音量の急変"), RHYTHM("音の長さが異なる"),
+    LEVEL("音量の急変"), RHYTHM("音の長さが異なる"), TIMBRE("音色の変化"),
 }
 
 data class PracticeRegion(

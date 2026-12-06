@@ -355,9 +355,12 @@ private fun FindingsDialog(
     val analysis = editor.trackAnalyses[take.id]
     val closeLatest by rememberUpdatedState(close)
     val regions by produceState<List<PracticeRegion>?>(null, editor.analysis, analysis, sync) {
-        value = withContext(Dispatchers.Default) {
-            if (analysis == null) emptyList()
-            else findPracticeRegions(editor.analysis, editor.project.info, analysis, take.info, sync)
+        value = try {
+            model.findings(editor, take)
+        } catch (exception: kotlinx.coroutines.CancellationException) {
+            throw exception
+        } catch (_: java.io.IOException) {
+            emptyList()
         }
     }
     AlertDialog(onDismissRequest = close, title = { Text("練習候補") }, text = {
@@ -370,6 +373,7 @@ private fun FindingsDialog(
                     val unit = when (item.type) {
                         PracticeFinding.EARLY, PracticeFinding.LATE, PracticeFinding.RHYTHM, PracticeFinding.LANDING -> "ms"
                         PracticeFinding.LEVEL -> "dB"
+                        PracticeFinding.TIMBRE -> "%（重心の変化）"
                         else -> "cent"
                     }
                     Text("${timeLabel(item.start, true)}  ${item.type.label}", style = MaterialTheme.typography.titleSmall)
