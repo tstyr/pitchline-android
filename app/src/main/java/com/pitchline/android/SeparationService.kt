@@ -28,6 +28,7 @@ sealed interface SeparationStatus {
     data class Finished(
         val id: String?, val message: String, val openResult: Boolean = false, val request: String = "",
         val inspection: PitchEngine? = null, val trackId: String? = null,
+        val pitchFailed: Boolean = false,
     ) : SeparationStatus
 }
 
@@ -86,6 +87,9 @@ class SeparationService : Service() {
             val completion = try {
                 wakeLock.acquire(6 * 60 * 60 * 1000L)
                 val project = if (importUri != null) {
+                    if (profile.engine.usesRmvpe && !RmvpeModel.available(this@SeparationService)) {
+                        throw RmvpeAnalysisException(RMVPE_MODEL_REQUIRED)
+                    }
                     val id = store.newId().also { importingId = it }
                     runCatching { contentResolver.takePersistableUriPermission(importUri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
                     val name = contentResolver.query(importUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -95,26 +99,23 @@ class SeparationService : Service() {
                     Project(id, importUri.toString(), name, info, NoteHistory(emptyList()), originalAnalyzed = false,
                         isolatedVocal = intent?.getBooleanExtra("isolatedVocal", false) == true)
                 } else existingId?.let(store::load)
-                var fallback: String? = null
-                fun onFallback(reason: String) { fallback = reason }
-                fun result(text: String) = fallback?.let { "$text · $it（YINで解析）" } ?: text
                 if (downloadPitch) {
                     RmvpeModel.prepare(this@SeparationService) { update(it.text, it.fraction) }
                     SeparationStatus.Finished(null, "RMVPEモデルを保存しました", request = request)
                 } else if (engine != null) {
                     val source = requireNotNull(project) { "解析するプロジェクトがありません" }
-                    val actual = inspectSource(store, source, engine, trackId, ::onFallback)
-                    SeparationStatus.Finished(source.id, result("音程解析が完了しました"), request = request,
-                        inspection = actual, trackId = trackId)
+                    inspectSource(store, source, engine, trackId)
+                    SeparationStatus.Finished(source.id, "音程解析が完了しました", request = request,
+                        inspection = engine, trackId = trackId)
                 } else if (mode == null) {
                     val source = requireNotNull(project)
                     val analysis = analyzeForProfile(this@SeparationService, store.original(source.id), source.info, profile,
-                        source.isolatedVocal, ::update, ::onFallback)
+                        source.isolatedVocal, progress = ::update)
                     store.writeAnalysis(source.id, "original", analysis)
                     ensureActive()
                     store.save(source.copy(original = NoteHistory(segment(analysis, source.info.rate)), originalAnalyzed = true))
                     imported = true
-                    SeparationStatus.Finished(source.id, result("音程解析が完了しました"), openResult = true, request = request)
+                    SeparationStatus.Finished(source.id, "音程解析が完了しました", openResult = true, request = request)
                 } else {
                     val separationMode = mode
                     val graph = ModelStore(this@SeparationService).prepareDetailed(separationMode) { update(it.text, it.fraction) }
@@ -130,7 +131,7 @@ class SeparationService : Service() {
                             update("推論エンジンを準備中")
                             Separator.separate(graph, store.original(project.id), vocal, backing, project.info, separationMode,
                                 stage = { title -> update(title) }) { update("ボーカルを分離中", it) }
-                            val analysis = analyzeForProfile(this@SeparationService, vocal, project.info, profile, true, ::update, ::onFallback)
+                            val analysis = analyzeForProfile(this@SeparationService, vocal, project.info, profile, true, progress = ::update)
                             store.writeAnalysis(project.id, key, analysis)
                             project.copy(stems = project.stems + (separationMode.key to Stems(key, NoteHistory(segment(analysis, project.info.rate)))))
                         } else project
@@ -138,11 +139,13 @@ class SeparationService : Service() {
                         store.save(updated.copy(source = separationMode.key, modified = System.currentTimeMillis()))
                         pending = null
                         imported = true
-                        SeparationStatus.Finished(project.id, result("ボーカル分離が完了しました"), importUri != null, request)
+                        SeparationStatus.Finished(project.id, "ボーカル分離が完了しました", importUri != null, request)
                     }
                 }
             } catch (_: CancellationException) {
                 SeparationStatus.Finished(null, "キャンセルしました", request = request)
+            } catch (error: RmvpeAnalysisException) {
+                SeparationStatus.Finished(null, error.message.orEmpty(), request = request, pitchFailed = true)
             } catch (_: OutOfMemoryError) {
                 SeparationStatus.Finished(null, "メモリ不足で${actionLabel}を中断しました", request = request)
             } catch (error: Exception) {
@@ -168,8 +171,8 @@ class SeparationService : Service() {
     }
 
     private suspend fun inspectSource(
-        store: ProjectStore, project: Project, engine: PitchEngine, trackId: String?, fallback: (String) -> Unit,
-    ): PitchEngine {
+        store: ProjectStore, project: Project, engine: PitchEngine, trackId: String?,
+    ) {
         val comparison = if (trackId == null) null else store.loadComparison(project.id)
         val track = comparison?.tracks?.firstOrNull { it.id == trackId }
         if (trackId != null) require(track != null && track.role != TrackRole.BACKING && track.role != TrackRole.MIDI) {
@@ -179,16 +182,9 @@ class SeparationService : Service() {
         val file = if (track == null) store.vocal(project) else store.trackAudio(project.id, track.id)
         val analysis = store.cachedInspection(project, engine, trackId) ?: run {
             val value = if (engine.usesRmvpe) {
-                try {
-                    RmvpeModel.prepare(this) { update(it.text, it.fraction) }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    android.util.Log.w("PitchlinePitch", "Could not prepare RMVPE", error)
-                }
                 val profile = if (engine == PitchEngine.RMVPE_HQ) PitchProfile.MAXIMUM else PitchProfile.HIGH
                 val isolated = track == null && (project.activeStems != null || project.isolatedVocal)
-                analyzeForProfile(this, file, info, profile, isolated, ::update, fallback)
+                analyzeForProfile(this, file, info, profile, isolated, downloadIfMissing = true, progress = ::update)
             } else Processing.analyze(file, info, engine) { update("音程を解析中", it) }
             currentCoroutineContext().ensureActive()
             store.writeInspection(project, value.engine, value, trackId)
@@ -204,7 +200,6 @@ class SeparationService : Service() {
                 if (it.id != track.id) it else it.copy(analysisEngine = analysis.engine, syncBySource = it.syncBySource + (project.analysisKey to next))
             }))
         }
-        return analysis.engine
     }
 
     private fun finish(completion: SeparationStatus.Finished) {

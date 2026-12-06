@@ -145,31 +145,37 @@ class DeviceAudioTest {
         }
     }
 
-    @Test fun engineProfileHandlesMissingOrUnreadableWeightsAndPreservesThePitchTrack(): Unit = runBlocking {
+    @Test fun highPrecisionRequiresRmvpeAndFastModeStillUsesYin(): Unit = runBlocking {
         val directory = File(context.cacheDir, "rmvpe-fallback-test").apply { mkdirs() }
         try {
             val isolated = object : ContextWrapper(context) {
                 override fun getNoBackupFilesDir(): File = directory
+                override fun getAssets() = test.context.assets
             }
             val input = fixture(directory, "wav")
             val pcm = File(directory, "source.pcm")
             val info = AudioImport.decode(context, Uri.fromFile(input), pcm) {}
-            val fast = analyzeForProfile(isolated, pcm, info, PitchProfile.FAST, false, { _, _ -> })
+            val fast = analyzeForProfile(isolated, pcm, info, PitchProfile.FAST, false) { _, _ -> }
             assertEquals(PitchEngine.FAST, fast.engine)
+            assertEquals(215f, fast.pitchAt(.5, info.rate), 2f)
+            val unavailable = runCatching { analyzeForProfile(isolated, pcm, info, PitchProfile.HIGH, false) { _, _ -> } }
+            assertTrue(unavailable.exceptionOrNull() is RmvpeAnalysisException)
+            assertEquals(RMVPE_MODEL_REQUIRED, unavailable.exceptionOrNull()?.message)
             val model = File(directory, "pitch-models/rmvpe-scicom-v1.onnx")
             model.parentFile!!.mkdirs()
             java.io.RandomAccessFile(model, "rw").use { it.setLength(RmvpeModel.BYTES) }
-            val messages = mutableListOf<String>()
-            val fallback = analyzeForProfile(isolated, pcm, info, PitchProfile.HIGH, false, { _, _ -> }, messages::add)
-            assertEquals(PitchEngine.PRECISE, fallback.engine)
-            assertTrue(messages.isNotEmpty())
-            assertEquals(215f, fallback.pitchAt(.5, info.rate), 2f)
+            val stages = mutableListOf<String>()
+            val unreadable = runCatching {
+                analyzeForProfile(isolated, pcm, info, PitchProfile.HIGH, false) { stage, _ -> stages += stage }
+            }
+            assertTrue(unreadable.exceptionOrNull() is RmvpeAnalysisException)
+            assertTrue(stages.none { "YIN" in it })
         } finally {
             directory.deleteRecursively()
         }
     }
 
-    @Test fun rmvpeWorkerExitFallsBackToYinAndASecondAnalysisCanUseRmvpe(): Unit = runBlocking {
+    @Test fun rmvpeWorkerExitRetriesWithRmvpeAndRepeatedFailureReturnsAnError(): Unit = runBlocking {
         val directory = File(context.cacheDir, "rmvpe-worker-test").apply { mkdirs() }
         try {
             val input = fixture(directory, "wav")
@@ -177,30 +183,61 @@ class DeviceAudioTest {
             val info = AudioImport.decode(context, Uri.fromFile(input), pcm) {}
             RmvpeModel.prepare(context) {}
             val activityManager = context.getSystemService(ActivityManager::class.java)
-            val messages = mutableListOf<String>()
-            var terminated = false
-            val fallback = withTimeout(90_000) {
-                analyzeForProfile(context, pcm, info, PitchProfile.HIGH, false, { stage, fraction ->
-                    if (!terminated && stage == "RMVPEで音程を解析中" && fraction > 0f && fraction < 1f) {
-                        val worker = activityManager.runningAppProcesses.single { it.processName == "${context.packageName}:rmvpe" }
-                        assertTrue(worker.pid != Process.myPid())
-                        Process.killProcess(worker.pid)
-                        terminated = true
+            suspend fun analyzeWithWorkerExits(number: Int): Result<Analysis> {
+                var terminated = 0
+                var lastPid = Process.myPid()
+                val result = runCatching {
+                    withTimeout(90_000) {
+                        analyzeForProfile(context, pcm, info, PitchProfile.HIGH, false) { stage, fraction ->
+                            assertTrue("YIN" !in stage)
+                            if (terminated >= number || stage != "RMVPEで音程を解析中" || fraction <= 0f || fraction >= 1f) {
+                                return@analyzeForProfile
+                            }
+                            val worker = activityManager.runningAppProcesses.firstOrNull {
+                                it.processName == "${context.packageName}:rmvpe" && it.pid != lastPid
+                            } ?: return@analyzeForProfile
+                            lastPid = worker.pid
+                            Process.killProcess(worker.pid)
+                            terminated++
+                        }
                     }
-                }, messages::add)
+                }
+                assertEquals(number, terminated)
+                return result
             }
-            assertTrue(terminated)
-            assertEquals(listOf("RMVPEの処理が中断されました"), messages)
-            assertEquals(PitchEngine.PRECISE, fallback.engine)
-            assertEquals(215f, fallback.pitchAt(.5, info.rate), 2f)
-
-            val retry = withTimeout(90_000) {
-                analyzeForProfile(context, pcm, info, PitchProfile.HIGH, false, { _, _ -> })
-            }
+            val retry = analyzeWithWorkerExits(1).getOrThrow()
             assertEquals(PitchEngine.RMVPE, retry.engine)
             assertEquals(215f, retry.pitchAt(.5, info.rate), 8f)
+            assertTrue(analyzeWithWorkerExits(2).exceptionOrNull() is RmvpeAnalysisException)
         } finally {
             directory.deleteRecursively()
+        }
+    }
+
+    @Test fun reducedMemoryRmvpeKeepsPitchAcrossFiveMinutesAndThirtyThreeSeconds(): Unit = runBlocking {
+        val pcm = File.createTempFile("rmvpe-long-", ".pcm", context.cacheDir)
+        try {
+            val model = RmvpeModel.prepare(context) {}
+            val duration = 333
+            val rate = 16_000
+            val info = AudioInfo(rate, 1, rate.toLong() * duration)
+            val second = FloatArray(rate) {
+                val phase = 2 * PI * 215 * it / rate
+                (.32 * sin(phase) + .12 * sin(2 * phase)).toFloat()
+            }
+            PcmWriter(pcm).use { writer -> repeat(duration) { writer.write(second) } }
+
+            val analysis = withTimeout(180_000) {
+                RmvpeWorker.analyze(context, model, pcm, info, PitchEngine.RMVPE, true, reduceMemory = true) {}
+            }
+            assertEquals(PitchEngine.RMVPE, analysis.engine)
+            assertEquals(duration * 100, analysis.f0.size)
+            for (seconds in listOf(.5, 60.5, 180.5, 332.5)) {
+                assertEquals(215f, analysis.pitchAt(seconds, rate), 8f)
+            }
+            assertTrue(analysis.f0.count { it in 207f..223f } >= analysis.f0.size * .98)
+        } finally {
+            pcm.delete()
         }
     }
 

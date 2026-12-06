@@ -53,6 +53,7 @@ data class Session(
     val looping: Boolean = false,
     val loopRange: IntRange? = null,
     val pendingImport: Uri? = null,
+    val pitchError: String? = null,
     val studioMode: StudioMode = StudioMode.EDIT,
     val comparisonListen: ComparisonListen = ComparisonListen.MIX,
     val selectedTrack: String? = null,
@@ -112,7 +113,11 @@ class MainModel(application: Application) : AndroidViewModel(application) {
                             }
                                 .onFailure { resultMessage = "分離結果を開けません: ${it.message.orEmpty()}" }
                         }
-                        mutable.update { it.copy(separation = null, message = resultMessage) }
+                        mutable.update { it.copy(
+                            separation = null,
+                            message = resultMessage.takeUnless { status.pitchFailed },
+                            pitchError = resultMessage.takeIf { status.pitchFailed },
+                        ) }
                         SeparationService.consumed(status)
                         refresh()
                     }
@@ -122,6 +127,7 @@ class MainModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissMessage() = mutable.update { it.copy(message = null) }
+    fun dismissPitchError() = mutable.update { it.copy(pitchError = null) }
     private fun message(text: String) = mutable.update { it.copy(message = text) }
 
     private fun refresh() = viewModelScope.launch {
@@ -465,7 +471,7 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         work("解析結果を開いています", false) {
             val analysis = if (key == "original" && !next.originalAnalyzed) {
                 analyzeForProfile(app, store.original(next.id), next.info, state.value.prefs.pitchProfile,
-                    next.isolatedVocal, ::progress, ::pitchFallback).also {
+                    next.isolatedVocal, progress = ::progress).also {
                     store.writeAnalysis(next.id, "original", it)
                     next = next.copy(original = NoteHistory(segment(it, next.info.rate)), originalAnalyzed = true)
                 }
@@ -538,7 +544,7 @@ class MainModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-    fun hasRmvpe() = RmvpeModel.downloaded(app) || RmvpeModel.bundled(app)
+    fun hasRmvpe() = RmvpeModel.available(app)
     fun hasInstalledRmvpe() = RmvpeModel.downloaded(app)
 
     fun canInspectRmvpe(engine: PitchEngine, track: String? = null): Boolean = hasRmvpe() || state.value.editor?.let {
@@ -556,8 +562,6 @@ class MainModel(application: Application) : AndroidViewModel(application) {
             message("RMVPEモデルを削除しました")
         }
     }
-
-    private fun pitchFallback(reason: String) = message("$reason · YINで解析しました")
 
     fun inspect(engine: PitchEngine, track: String? = null) {
         val editor = state.value.editor ?: return
@@ -624,7 +628,7 @@ class MainModel(application: Application) : AndroidViewModel(application) {
             val name = title ?: audioName(uri)
             val info = AudioImport.decode(app, uri, file) { progress("トラックを読み込み中", it) }
             val analysis = if (role != TrackRole.BACKING)
-                analyzeForProfile(app, file, info, state.value.prefs.pitchProfile, false, ::progress, ::pitchFallback)
+                analyzeForProfile(app, file, info, state.value.prefs.pitchProfile, false, progress = ::progress)
             else Processing.analyze(file, info, detectPitch = false) { progress("伴奏の波形を解析中", it) }
             PreparedTrack(name, info, analysis)
         }
@@ -1038,6 +1042,8 @@ class MainModel(application: Application) : AndroidViewModel(application) {
                 withContext(Dispatchers.IO) { body() }
             } catch (_: CancellationException) {
                 message("キャンセルしました")
+            } catch (error: RmvpeAnalysisException) {
+                mutable.update { it.copy(pitchError = error.message) }
             } catch (_: OutOfMemoryError) {
                 message("メモリ不足で処理を中断しました")
             } catch (error: Exception) {

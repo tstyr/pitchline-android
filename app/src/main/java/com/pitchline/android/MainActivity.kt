@@ -376,7 +376,14 @@ private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel 
             MidiImportDialog(pending, !locked, model::closeMidi) { model.addMidi(pending, it) }
         }
         val editor = session.editor
-        if (session.pendingImport != null) ImportDialog(session.prefs.pitchProfile, model.hasRmvpe(), model::dismissImport) { mode, isolated ->
+        session.pitchError?.let { reason ->
+            AlertDialog(onDismissRequest = model::dismissPitchError, title = { Label("RMVPEで解析できませんでした") },
+                text = { Label(reason) }, containerColor = panel,
+                confirmButton = { TextButton(model::dismissPitchError) { Label("閉じる") } })
+        }
+        if (session.pendingImport != null && !locked) ImportDialog(
+            session.prefs.pitchProfile, model.hasRmvpe(), model::dismissImport, model::downloadRmvpe,
+        ) { mode, isolated ->
             if (mode != null && Build.VERSION.SDK_INT >= 33 &&
                 androidx.core.content.ContextCompat.checkSelfPermission(model.getApplication(), Manifest.permission.POST_NOTIFICATIONS)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -825,19 +832,24 @@ fun SettingSwitch(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
 }
 
 @Composable
-private fun ImportDialog(profile: PitchProfile, hasRmvpe: Boolean, close: () -> Unit, start: (SeparationMode?, Boolean) -> Unit) {
+private fun ImportDialog(
+    profile: PitchProfile, hasRmvpe: Boolean, close: () -> Unit, downloadRmvpe: () -> Unit,
+    start: (SeparationMode?, Boolean) -> Unit,
+) {
     var mode by rememberSaveable(profile) {
         mutableStateOf<SeparationMode?>(if (profile == PitchProfile.MAXIMUM) SeparationMode.HIGH else SeparationMode.STANDARD)
     }
     var isolated by rememberSaveable { mutableStateOf(false) }
+    val needsModel = profile.engine.usesRmvpe && !hasRmvpe
     AlertDialog(onDismissRequest = close, title = { Label("解析前にボーカルを分離しますか？") }, containerColor = panel,
-        confirmButton = { Button({ start(mode, mode == null && isolated) }, modifier = Modifier.testTag("import-start"), shape = shape) {
-            Label(if (mode == null) "そのまま解析" else "分離してから解析")
-        } }, dismissButton = { TextButton(close) { Label("キャンセル") } }, text = {
+        confirmButton = {
+            if (needsModel) Button(downloadRmvpe, shape = shape) { Label("RMVPEモデルを取得（約186 MB）") }
+            else Button({ start(mode, mode == null && isolated) }, modifier = Modifier.testTag("import-start"), shape = shape) {
+                Label(if (mode == null) "そのまま解析" else "分離してから解析")
+            }
+        }, dismissButton = { TextButton(close) { Label("キャンセル") } }, text = {
             Column {
-                val engine = if (profile.engine.usesRmvpe && !hasRmvpe) "YIN（RMVPEモデルは設定から取得）"
-                    else profile.engine.label
-                Label("${profile.label} · $engine", fontSize = 13.sp, color = dim)
+                Label("${profile.label} · ${profile.engine.label}", fontSize = 13.sp, color = dim)
                 (listOf<SeparationMode?>(SeparationMode.STANDARD, SeparationMode.HIGH, null)).forEach { option ->
                     Row(Modifier.fillMaxWidth().clickable { mode = option }.testTag("import-${option?.key ?: "original"}")
                         .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {

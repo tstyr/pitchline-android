@@ -4,7 +4,7 @@ Android 上で歌唱の音程解析、ボーカル比較、音感トレーニン
 
 ## APK の直接ダウンロード
 
-[軽量版](https://github.com/tstyr/pitchline-android/releases/download/v0.7.0-pitch.4/Pitchline-v0.7.0-pitch.4-arm64-debug.apk) · [RMVPE同梱版](https://github.com/tstyr/pitchline-android/releases/download/v0.7.0-pitch.4/Pitchline-v0.7.0-pitch.4-arm64-offline-debug.apk) · [リリースとSHA-256](https://github.com/tstyr/pitchline-android/releases/tag/v0.7.0-pitch.4)
+[軽量版](https://github.com/tstyr/pitchline-android/releases/download/v0.7.0-pitch.5/Pitchline-v0.7.0-pitch.5-arm64-debug.apk) · [RMVPE同梱版](https://github.com/tstyr/pitchline-android/releases/download/v0.7.0-pitch.5/Pitchline-v0.7.0-pitch.5-arm64-offline-debug.apk) · [リリースとSHA-256](https://github.com/tstyr/pitchline-android/releases/tag/v0.7.0-pitch.5)
 
 ARM64、Android 9以降、R8最適化済みのDebug署名。軽量版でRMVPEを使う場合は設定からモデルを取得します。同梱版では初回からRMVPEをオフラインで利用できます。 以前のDebug版から更新する場合は、先にプロジェクトをZIPにバックアップしてください。
 
@@ -142,7 +142,9 @@ Linux x86_64 で、DSP 処理時間は従来4.59秒、高速5.00秒、高精度6
 python3 scripts/benchmark-pitch.py /path/to/vocadito.zip
 ```
 
-設定の「音程解析」で、高速（YIN）、高精度（既定、RMVPE）、最高精度（新規読み込み時にHQ分離を選択済み、RMVPEの追跡強化）を選べます。分離済みボーカルやソロ録音は「分離しない」「ボーカル単体」で読み込めます。軽量 APK では設定からモデルを取得します。RMVPE 同梱 APK では初回にモデルを展開し、取得済みモデルと同様にオフラインで動作します。モデルが使えないときはYIN・Viterbiで解析し、使ったエンジンを表示します。どちらの APK でも Open-Unmix 分離には分離モデルの初回取得が必要です。
+設定の「音程解析」で、高速（YIN）、高精度（既定、RMVPE）、最高精度（新規読み込み時にHQ分離を選択済み、RMVPEの追跡強化）を選べます。分離済みボーカルやソロ録音は「分離しない」「ボーカル単体」で読み込めます。軽量 APK では取り込み画面や設定からモデルを取得します。RMVPE 同梱 APK では初回にモデルを展開し、取得済みモデルと同様にオフラインで動作します。
+
+高精度・最高精度では RMVPE を使います。処理プロセスが終了した場合は、短い区間と1スレッドで RMVPE を再試行します。解析を完了できない場合は理由を表示し、使ったエンジンは解析結果に表示します。どちらの APK でも Open-Unmix 分離には分離モデルの初回取得が必要です。
 
 RMVPE の10 msの生のF0、候補を追跡して選んだF0、ピッチ編集後の目標を別々に保存または計算します。保存済みプロジェクトの解析と編集履歴は従来どおり開けます。解析モードで別エンジンを使った追加解析は、編集履歴とは別に保存されます。測定値、手順、限界は [PITCH_ACCURACY_REPORT.md](PITCH_ACCURACY_REPORT.md) を参照してください。
 

@@ -6,8 +6,12 @@ import ai.onnxruntime.OrtSession
 import ai.onnxruntime.OrtProvider
 import ai.onnxruntime.TensorInfo
 import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
+import android.os.Build
+import android.util.Log
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlinx.coroutines.*
@@ -27,6 +31,7 @@ object RmvpeModel {
     private fun file(context: Context) = File(context.noBackupFilesDir, "pitch-models/$FILENAME")
     fun downloaded(context: Context) = local(context) != null
     fun bundled(context: Context) = context.assets.list(ASSET_DIRECTORY)?.contains(FILENAME) == true
+    fun available(context: Context) = downloaded(context) || bundled(context)
     fun local(context: Context): File? = file(context).takeIf { it.isFile && it.length() == BYTES }
     suspend fun delete(context: Context) = gate.withLock {
         RmvpeWorker.deleteModel(file(context))
@@ -55,18 +60,20 @@ private const val MODEL_HOP = 160
 private const val BINS = 360
 private const val CORE = 200
 private const val TRACK_CONTEXT = 12
-private const val INFERENCE_HEADROOM_BYTES = 640L * 1024 * 1024
+internal const val RMVPE_MODEL_REQUIRED = "RMVPEモデルを取得してから、もう一度解析してください。"
+internal class RmvpeAnalysisException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 internal object RmvpeSession {
     private val lock = Mutex()
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var active: OrtSession? = null
     private var modelPath: String? = null
+    private var reducedMemory = false
     private var evict: Job? = null
 
-    internal fun create(model: File, xnnpack: Boolean = false): OrtSession =
+    internal fun create(model: File, xnnpack: Boolean = false, reduceMemory: Boolean = false): OrtSession =
         OrtSession.SessionOptions().use { options ->
-            options.setIntraOpNumThreads(if (xnnpack) 1 else 2)
+            options.setIntraOpNumThreads(if (xnnpack || reduceMemory) 1 else 2)
             options.setInterOpNumThreads(1)
             options.addConfigEntry("session.intra_op.allow_spinning", "0")
             // Graph rewriting temporarily holds several copies of the RMVPE weights during startup.
@@ -88,12 +95,13 @@ internal object RmvpeSession {
         close()
     }
 
-    suspend fun <T> use(model: File, block: suspend (OrtSession) -> T): T = lock.withLock {
+    suspend fun <T> use(model: File, reduceMemory: Boolean, block: suspend (OrtSession) -> T): T = lock.withLock {
         evict?.cancel()
-        if (modelPath != model.path) close()
-        val session = active ?: create(model).also {
+        if (modelPath != model.path || reducedMemory != reduceMemory) close()
+        val session = active ?: create(model, reduceMemory = reduceMemory).also {
             active = it
             modelPath = model.path
+            reducedMemory = reduceMemory
         }
         try {
             block(session)
@@ -123,42 +131,80 @@ enum class PitchProfile(val label: String, val description: String) {
 
 suspend fun analyzeForProfile(
     context: Context, audio: File, info: AudioInfo, profile: PitchProfile, isolatedVocal: Boolean,
-    progress: (String, Float) -> Unit, fallback: (String) -> Unit = {},
+    downloadIfMissing: Boolean = false, progress: (String, Float) -> Unit,
 ): Analysis {
     if (profile == PitchProfile.FAST) {
         return Processing.analyze(audio, info, PitchEngine.FAST) { progress("YINで音程を解析中", it) }
     }
-    val reason = if (!RmvpeModel.downloaded(context) && !RmvpeModel.bundled(context)) "RMVPEモデル未取得" else {
-        val available = ActivityManager.MemoryInfo().also { context.getSystemService(ActivityManager::class.java).getMemoryInfo(it) }
-        if (available.lowMemory || available.availMem - available.threshold < INFERENCE_HEADROOM_BYTES) "端末の空きメモリ不足" else try {
-            val model = RmvpeModel.local(context) ?: RmvpeModel.prepare(context) { progress(it.text, it.fraction ?: 0f) }
-            progress("RMVPEを初期化中", 0f)
-            return RmvpeWorker.analyze(context, model, audio, info, profile.engine, isolatedVocal) {
-                progress("RMVPEで音程を解析中", it)
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            currentCoroutineContext().ensureActive()
-            android.util.Log.w("PitchlinePitch", "RMVPE failed", error)
-            if (error is RmvpeWorkerException) error.message else "RMVPEを実行できませんでした"
-        } catch (_: OutOfMemoryError) {
-            "RMVPEのメモリ不足"
-        } catch (_: LinkageError) {
-            "RMVPEランタイムを読み込めませんでした"
-        }
+    if (!downloadIfMissing && !RmvpeModel.available(context)) throw RmvpeAnalysisException(RMVPE_MODEL_REQUIRED)
+    val model = try {
+        RmvpeModel.local(context) ?: RmvpeModel.prepare(context) { progress(it.text, it.fraction ?: 0f) }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        throw RmvpeAnalysisException("RMVPEモデルを準備できませんでした。 ${error.message.orEmpty()}".trimEnd(), error)
     }
-    fallback(reason)
-    return Processing.analyze(audio, info, PitchEngine.PRECISE) { progress("$reason · YINで解析中", it) }
+    val manager = context.getSystemService(ActivityManager::class.java)
+    val memory = ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
+    var startedAt = System.currentTimeMillis()
+    suspend fun run(reduceMemory: Boolean) =
+        RmvpeWorker.analyze(context, model, audio, info, profile.engine, isolatedVocal, reduceMemory) {
+            progress("RMVPEで音程を解析中", it)
+        }
+
+    progress("RMVPEを初期化中", 0f)
+    return try {
+        try {
+            run(memory.lowMemory)
+        } catch (error: RmvpeWorkerException) {
+            if (!error.retryable || memory.lowMemory) throw error
+            Log.w("PitchlinePitch", "Retrying RMVPE with smaller chunks", error)
+            progress("RMVPEを短い区間で再試行中", 0f)
+            startedAt = System.currentTimeMillis()
+            run(true)
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: RmvpeWorkerException) {
+        currentCoroutineContext().ensureActive()
+        Log.w("PitchlinePitch", "RMVPE failed", error)
+        val reason = if (error.workerDied) workerExitReason(context, manager, startedAt) ?: error.message else error.message
+        throw RmvpeAnalysisException(reason, error)
+    } catch (error: Exception) {
+        currentCoroutineContext().ensureActive()
+        Log.w("PitchlinePitch", "RMVPE failed", error)
+        throw RmvpeAnalysisException("RMVPEの解析を完了できませんでした。時間をおいて再試行してください。", error)
+    } catch (error: OutOfMemoryError) {
+        throw RmvpeAnalysisException("RMVPEのメモリが不足しています。ほかのアプリを閉じて再試行してください。", error)
+    }
+}
+
+private fun workerExitReason(context: Context, manager: ActivityManager, startedAt: Long): String? {
+    if (Build.VERSION.SDK_INT < 30) return null
+    val exit = runCatching {
+        manager.getHistoricalProcessExitReasons(context.packageName, 0, 10).firstOrNull {
+            it.processName == "${context.packageName}:rmvpe" && it.timestamp >= startedAt
+        }
+    }.getOrNull() ?: return null
+    Log.w("PitchlinePitch", "RMVPE worker exit reason=${exit.reason} status=${exit.status}")
+    return when (exit.reason) {
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "Androidがメモリ不足でRMVPEを終了しました。ほかのアプリを閉じて再試行してください。"
+        ApplicationExitInfo.REASON_CRASH_NATIVE -> "RMVPEのネイティブ処理がクラッシュしました。"
+        ApplicationExitInfo.REASON_ANR -> "RMVPEが応答を停止しました。再試行してください。"
+        else -> null
+    }
 }
 
 suspend fun analyzeRmvpe(
     model: File, audio: File, info: AudioInfo, engine: PitchEngine = PitchEngine.RMVPE, isolatedVocal: Boolean = false,
-    progress: Progress,
-): Analysis = RmvpeSession.use(model) { session -> trackRmvpe(session, audio, info, engine, isolatedVocal, progress) }
+    reduceMemory: Boolean = false, progress: Progress,
+): Analysis = RmvpeSession.use(model, reduceMemory) { session ->
+    trackRmvpe(session, audio, info, engine, isolatedVocal, if (reduceMemory) CORE / 2 else CORE, progress)
+}
 
 internal suspend fun trackRmvpe(
-    session: OrtSession, audio: File, info: AudioInfo, engine: PitchEngine, isolatedVocal: Boolean, progress: Progress,
+    session: OrtSession, audio: File, info: AudioInfo, engine: PitchEngine, isolatedVocal: Boolean,
+    coreFrames: Int = CORE, progress: Progress,
 ): Analysis = coroutineScope {
     require(engine.usesRmvpe)
     val strict = engine == PitchEngine.RMVPE_HQ
@@ -171,7 +217,7 @@ internal suspend fun trackRmvpe(
     val contextFrames = if (strict) 64 else 48
     fun analysisFrame(modelFrame: Int) = (modelFrame * info.rate.toDouble() / (100.0 * hop)).roundToInt()
     fun modelFrame(analysisFrame: Int) = (analysisFrame * hop.toDouble() * 100 / info.rate).roundToInt()
-    val maxSamples = (CORE + 2 * contextFrames) * MODEL_HOP
+    val maxSamples = (coreFrames + 2 * contextFrames) * MODEL_HOP
     val tensor = ByteBuffer.allocateDirect(maxSamples * Float.SIZE_BYTES).order(ByteOrder.nativeOrder()).asFloatBuffer()
     val environment = OrtEnvironment.getEnvironment()
     var earlier = FloatArray(0)
@@ -183,9 +229,9 @@ internal suspend fun trackRmvpe(
         }
         try {
             PcmReader(audio, info.channels).use { reader ->
-                for (first in 0 until count step CORE) {
+                for (first in 0 until count step coreFrames) {
                     ensureActive()
-                    val until = minOf(first + CORE, count)
+                    val until = minOf(first + coreFrames, count)
                     val left = maxOf(0, first - TRACK_CONTEXT)
                     val right = minOf(count, until + TRACK_CONTEXT)
                     val origin = maxOf(0, first - contextFrames)

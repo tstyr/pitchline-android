@@ -130,8 +130,10 @@ class EditorUiTest {
         val reference = File(compose.activity.cacheDir, "ui-reference.wav")
         context.assets.open("reference.wav").use { input -> reference.outputStream().use { input.copyTo(it) } }
         lateinit var model: MainModel
+        kotlinx.coroutines.runBlocking { RmvpeModel.prepare(compose.activity) {} }
         compose.runOnUiThread {
             model = ViewModelProvider(compose.activity)[MainModel::class.java]
+            model.settings(model.state.value.prefs.copy(pitchProfile = PitchProfile.HIGH))
             model.requestImport(Uri.fromFile(reference))
         }
         compose.onNodeWithText("解析前にボーカルを分離しますか？").assertIsDisplayed()
@@ -139,6 +141,7 @@ class EditorUiTest {
         compose.onNodeWithTag("import-original").performClick()
         compose.onNodeWithTag("import-start").performClick()
         compose.waitUntil(60_000) { model.state.value.editor != null && model.state.value.work == null }
+        assertEquals(PitchEngine.RMVPE, model.state.value.editor!!.analysis.engine)
         compose.onNodeWithTag("piano-roll").assertIsDisplayed()
         compose.onNodeWithContentDescription("ノート操作").performClick()
         compose.onNodeWithText("次のノート").performClick()
@@ -160,6 +163,7 @@ class EditorUiTest {
         lateinit var model: MainModel
         compose.runOnUiThread {
             model = ViewModelProvider(compose.activity)[MainModel::class.java]
+            model.settings(model.state.value.prefs.copy(pitchProfile = PitchProfile.FAST))
             model.import(Uri.fromFile(reference))
         }
         compose.waitUntil(60_000) { model.state.value.editor != null && model.state.value.work == null }
@@ -217,6 +221,7 @@ class EditorUiTest {
         lateinit var model: MainModel
         compose.runOnUiThread {
             model = ViewModelProvider(compose.activity)[MainModel::class.java]
+            model.settings(model.state.value.prefs.copy(pitchProfile = PitchProfile.FAST))
             model.requestImport(Uri.fromFile(reference))
         }
         compose.onNodeWithTag("import-standard").assertIsDisplayed()

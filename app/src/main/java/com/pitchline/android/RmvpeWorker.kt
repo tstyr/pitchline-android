@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.os.Bundle
+import android.os.DeadObjectException
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -37,7 +38,12 @@ private const val PROGRESS = 2
 private const val FINISHED = 3
 private const val FAILED = 4
 
-internal class RmvpeWorkerException(override val message: String) : IOException(message)
+internal class RmvpeWorkerException(
+    override val message: String, val retryable: Boolean = false, val workerDied: Boolean = false, cause: Throwable? = null,
+) : IOException(message, cause)
+
+private fun interruptedWorker(cause: Throwable? = null) =
+    RmvpeWorkerException("RMVPEの処理が中断されました。", retryable = true, workerDied = true, cause = cause)
 
 internal object RmvpeWorker {
     private val gate = Mutex()
@@ -46,7 +52,7 @@ internal object RmvpeWorker {
 
     suspend fun analyze(
         context: Context, model: File, audio: File, info: AudioInfo, engine: PitchEngine,
-        isolatedVocal: Boolean, progress: Progress,
+        isolatedVocal: Boolean, reduceMemory: Boolean, progress: Progress,
     ): Analysis = gate.withLock {
         withContext(Dispatchers.IO) {
             val result = File.createTempFile("rmvpe-", ".bin", context.cacheDir)
@@ -59,6 +65,7 @@ internal object RmvpeWorker {
                     putLong("frames", info.frames)
                     putString("engine", engine.name)
                     putBoolean("isolated", isolatedVocal)
+                    putBoolean("reduceMemory", reduceMemory)
                 }
                 runWorker(context.applicationContext, result, request, progress)
                 readPitchAnalysis(result.inputStream()).also {
@@ -79,6 +86,7 @@ internal object RmvpeWorker {
                 FINISHED -> updates.close()
                 FAILED -> updates.close(RmvpeWorkerException(
                     message.data.getString("reason") ?: "RMVPEを実行できませんでした",
+                    retryable = message.arg1 == 1,
                 ))
             }
             true
@@ -93,7 +101,7 @@ internal object RmvpeWorker {
             override fun onNullBinding(name: ComponentName) = disconnected()
 
             private fun disconnected() {
-                val error = RmvpeWorkerException("RMVPEの処理が中断されました")
+                val error = interruptedWorker()
                 ready.completeExceptionally(error)
                 updates.close(error)
             }
@@ -112,6 +120,8 @@ internal object RmvpeWorker {
                 })
             }
             for (fraction in updates) progress(fraction)
+        } catch (error: DeadObjectException) {
+            throw interruptedWorker(error)
         } finally {
             updates.cancel()
             context.unbindService(connection)
@@ -147,8 +157,9 @@ class RmvpeWorkerService : Service() {
                         val info = AudioInfo(request.getInt("rate"), request.getInt("channels"), request.getLong("frames"))
                         val engine = PitchEngine.valueOf(requireNotNull(request.getString("engine")))
                         val isolatedVocal = request.getBoolean("isolated")
+                        val reduceMemory = request.getBoolean("reduceMemory")
                         val analysis = try {
-                            analyzeRmvpe(model, audio, info, engine, isolatedVocal) {
+                            analyzeRmvpe(model, audio, info, engine, isolatedVocal, reduceMemory) {
                                 reply.send(Message.obtain(null, PROGRESS, it.toRawBits(), 0))
                             }
                         } finally {
@@ -164,19 +175,19 @@ class RmvpeWorkerService : Service() {
             } catch (error: Throwable) {
                 Log.w("PitchlinePitch", "RMVPE worker failed", error)
                 val reason = when (error) {
-                    is OutOfMemoryError -> "RMVPEのメモリ不足"
+                    is OutOfMemoryError -> "RMVPEのメモリが不足しています。ほかのアプリを閉じて再試行してください。"
                     is LinkageError -> "RMVPEランタイムを読み込めませんでした"
                     else -> "RMVPEを実行できませんでした"
                 }
-                sendFailure(reply, reason)
+                sendFailure(reply, reason, retryable = error is OutOfMemoryError)
             }
         }
         return true
     }
 
-    private fun sendFailure(reply: Messenger, reason: String) {
+    private fun sendFailure(reply: Messenger, reason: String, retryable: Boolean = false) {
         runCatching {
-            reply.send(Message.obtain(null, FAILED).apply {
+            reply.send(Message.obtain(null, FAILED, if (retryable) 1 else 0, 0).apply {
                 data = Bundle().apply { putString("reason", reason) }
             })
         }
