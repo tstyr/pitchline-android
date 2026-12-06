@@ -12,28 +12,49 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 object Processing {
-    suspend fun analyze(file: File, info: AudioInfo, progress: Progress): Analysis {
+    suspend fun analyze(
+        file: File, info: AudioInfo, engine: PitchEngine = PitchEngine.PRECISE,
+        detectPitch: Boolean = true, progress: Progress,
+    ): Analysis {
         val hop = (info.rate * 0.012).roundToInt()
         val total = (info.frames + hop - 1) / hop
         require(total in 1..2_000_000) { "解析可能な再生時間を超えています" }
         val count = total.toInt()
         val f0 = FloatArray(count)
         val confidence = FloatArray(count)
-        val envelope = DoubleArray(count)
+        val rawF0 = FloatArray(count)
+        val rawConfidence = FloatArray(count)
+        val envelope = FloatArray(count)
         val peaks = FloatArray(minOf(count, 8000))
         PcmReader(file, info.channels).use { pcm ->
             for (first in 0 until count step 160) {
                 currentCoroutineContext().ensureActive()
                 val length = minOf(160, count - first)
                 val start = first.toLong() * hop
-                val base = (start - info.rate / 20).coerceAtLeast(0)
-                val end = minOf(info.frames, start + length.toLong() * hop + info.rate / 20)
+                val context = if (detectPitch && engine == PitchEngine.PRECISE) 24 else 0
+                val left = (first - context).coerceAtLeast(0)
+                val right = (first + length + context).coerceAtMost(count)
+                val stride = maxOf(1, info.rate / 11500)
+                val paddedStart = (left.toLong() * hop - info.rate / 20).coerceAtLeast(0)
+                val base = paddedStart - paddedStart % stride
+                val end = minOf(info.frames, right.toLong() * hop + info.rate / 20)
                 val audio = pcm.read(base, (end - base).toInt())
-                val result = NativeDsp.detect(audio, info.channels, info.rate, hop, (start - base).toInt(), length)
+                val origin = (left.toLong() * hop - base).toInt()
+                val legacy = engine == PitchEngine.LEGACY
+                val result = when {
+                    !detectPitch -> null
+                    legacy -> NativeDsp.detect(audio, info.channels, info.rate, hop, origin, right - left)
+                    else -> NativeDsp.trackPitch(audio, info.channels, info.rate, hop, origin, right - left, engine == PitchEngine.PRECISE)
+                }
                 for (i in 0 until length) {
                     val frame = first + i
-                    f0[frame] = result[2 * i]
-                    confidence[frame] = result[2 * i + 1]
+                    if (result != null) {
+                        val at = (frame - left) * if (legacy) 2 else 4
+                        rawF0[frame] = result[at]
+                        rawConfidence[frame] = result[at + 1]
+                        f0[frame] = result[at + if (legacy) 0 else 2]
+                        confidence[frame] = result[at + if (legacy) 1 else 3]
+                    }
                     val begin = (start - base).toInt() + i * hop
                     val last = minOf(begin + hop, audio.size / info.channels)
                     var energy = 0.0
@@ -45,20 +66,21 @@ object Processing {
                     }
                     val bucket = (frame.toLong() * peaks.size / count).toInt()
                     peaks[bucket] = maxOf(peaks[bucket], maximum)
-                    envelope[frame] = sqrt(energy / maxOf(1, (last - begin) * info.channels))
+                    envelope[frame] = sqrt(energy / maxOf(1, (last - begin) * info.channels)).toFloat()
                 }
                 progress((first + length).toFloat() / count)
             }
         }
-        stabilizePitch(f0, confidence)
-        return Analysis(hop, f0, confidence, peaks, estimateTempo(envelope, hop.toDouble() / info.rate))
+        if (engine == PitchEngine.LEGACY) stabilizePitch(f0, confidence)
+        return Analysis(hop, f0, confidence, peaks, estimateTempo(envelope, hop.toDouble() / info.rate),
+            engine, rawF0, rawConfidence, envelope)
     }
 
-    private fun estimateTempo(envelope: DoubleArray, step: Double): Float {
+    private fun estimateTempo(envelope: FloatArray, step: Double): Float {
         if (envelope.size * step < 9) return 0f
         val sampleCount = minOf(envelope.size, (90 / step).toInt())
         val onset = DoubleArray(sampleCount)
-        for (i in 2 until sampleCount) onset[i] = (ln1p(100 * envelope[i]) - ln1p(100 * envelope[i - 2])).coerceAtLeast(0.0)
+        for (i in 2 until sampleCount) onset[i] = (ln1p(100.0 * envelope[i]) - ln1p(100.0 * envelope[i - 2])).coerceAtLeast(0.0)
         val mean = onset.average()
         for (i in onset.indices) onset[i] -= mean
         val energy = onset.sumOf { it * it }

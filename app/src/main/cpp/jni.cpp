@@ -48,12 +48,37 @@ Java_com_pitchline_android_NativeDsp_detect(JNIEnv* env, jobject, jfloatArray in
 }
 
 extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_pitchline_android_NativeDsp_trackPitch(JNIEnv* env, jobject, jfloatArray input, jint channels, jint rate,
+                                               jint hop, jint first, jint count, jboolean precise) {
+    return run(env, [&] {
+        Floats pcm(env, input);
+        if (channels < 1 || channels > 2) throw std::invalid_argument("Invalid pitch analysis channels");
+        const auto pitch = pitchline::trackPitch(pcm.data(), pcm.length() / channels, channels, rate, hop, first, count, precise);
+        std::vector<float> output;
+        output.reserve(4 * pitch.size());
+        for (const auto& frame : pitch) {
+            output.insert(output.end(), {frame.raw.hz, frame.raw.confidence, frame.selected.hz, frame.selected.confidence});
+        }
+        return output;
+    });
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_pitchline_android_NativeDsp_resynthesize(JNIEnv* env, jobject, jfloatArray input, jint channels, jint rate,
                                                   jint hop, jint origin, jfloatArray f0, jfloatArray cents, jfloatArray formant) {
     return run(env, [&] {
         Floats pcm(env, input), pitch(env, f0), edit(env, cents), tone(env, formant);
         return pitchline::resynthesize(pcm.data(), pcm.length() / channels, channels, rate, hop, origin,
                                        pitch.data(), edit.data(), tone.data(), pitch.length());
+    });
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_pitchline_android_NativeDsp_magnitudeSpectrum(JNIEnv* env, jobject, jfloatArray input, jint channels) {
+    return run(env, [&] {
+        Floats pcm(env, input);
+        if (channels < 1 || channels > 2) throw std::invalid_argument("Invalid spectrum channels");
+        return pitchline::magnitudeSpectrum(pcm.data(), pcm.length() / channels, channels);
     });
 }
 

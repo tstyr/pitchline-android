@@ -20,7 +20,16 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
 
-data class EditorState(val project: Project, val analysis: Analysis, val selected: Set<Long> = emptySet())
+enum class StudioMode(val label: String) { EDIT("編集"), ANALYSIS("解析"), COMPARISON("比較") }
+
+data class EditorState(
+    val project: Project,
+    val analysis: Analysis,
+    val selected: Set<Long> = emptySet(),
+    val comparison: ComparisonProject = ComparisonProject(),
+    val trackAnalyses: Map<String, Analysis> = emptyMap(),
+    val inspection: Analysis? = null,
+)
 data class WorkStatus(val label: String, val percent: Int, val stoppable: Boolean = true)
 enum class ExportSource(val label: String, val listen: Listen, val unedited: Boolean = false) {
     MIX("ミックス", Listen.MIX),
@@ -42,6 +51,11 @@ data class Session(
     val looping: Boolean = false,
     val loopRange: IntRange? = null,
     val pendingImport: Uri? = null,
+    val studioMode: StudioMode = StudioMode.EDIT,
+    val comparisonListen: ComparisonListen = ComparisonListen.MIX,
+    val selectedTrack: String? = null,
+    val focusRegion: PracticeRegion? = null,
+    val comparisonSpeed: Float = 1f,
 )
 class MainModel(application: Application) : AndroidViewModel(application) {
     private val app = application
@@ -73,7 +87,7 @@ class MainModel(application: Application) : AndroidViewModel(application) {
                         if (status.id != null && (status.openResult || current?.project?.id == status.id)) {
                             val updated = runCatching { withContext(Dispatchers.IO) {
                                 val project = store.load(status.id)
-                                EditorState(project, store.readAnalysis(project))
+                                loadEditor(project)
                             } }
                             updated.onSuccess { editor ->
                                 if (status.openResult) setEditor(editor) else mutable.update { it.copy(editor = editor, loopRange = null) }
@@ -151,10 +165,24 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         work("プロジェクトを開いています", false) {
             saveJob?.join()
             val project = store.load(id)
-            val editor = EditorState(project, store.readAnalysis(project))
+            val editor = loadEditor(project)
             withContext(Dispatchers.Main) { setEditor(editor) }
         }
     }
+
+    private fun loadEditor(project: Project): EditorState {
+        val comparison = store.loadComparison(project.id)
+        val tracks = comparison.tracks.mapNotNull { track ->
+            try {
+                track.id to store.trackAnalysis(project.id, track.id)
+            } catch (_: java.io.FileNotFoundException) {
+                null
+            }
+        }.toMap()
+        return EditorState(project, store.readAnalysis(project), comparison = comparison, trackAnalyses = tracks)
+    }
+
+    fun pause() = stopPlayback()
 
     fun home() {
         finishGesture()
@@ -166,7 +194,9 @@ class MainModel(application: Application) : AndroidViewModel(application) {
     private fun setEditor(editor: EditorState) {
         beforeGesture = null
         playhead.value = 0
-        mutable.update { it.copy(editor = editor, listen = Listen.MIX, compare = false, loopRange = null, looping = false) }
+        mutable.update { it.copy(editor = editor, listen = Listen.MIX, compare = false, loopRange = null, looping = false,
+            selectedTrack = editor.comparison.tracks.firstOrNull { track -> track.role != TrackRole.BACKING }?.id, focusRegion = null,
+            comparisonListen = ComparisonListen.MIX) }
         refresh()
     }
 
@@ -386,10 +416,192 @@ class MainModel(application: Application) : AndroidViewModel(application) {
             } else store.readAnalysis(next)
             withContext(Dispatchers.Main) {
                 change(next, emptySet(), save = true)
-                mutable.update { it.copy(editor = it.editor?.copy(analysis = analysis), listen = Listen.MIX,
+                mutable.update { it.copy(editor = it.editor?.copy(analysis = analysis, inspection = null), listen = Listen.MIX,
                     loopRange = null, looping = false) }
             }
         }
+    }
+
+    fun setStudioMode(mode: StudioMode) {
+        if (locked() || state.value.studioMode == mode) return
+        finishGesture()
+        val playing = state.value.playing
+        mutable.update { it.copy(studioMode = mode) }
+        if (playing) play()
+    }
+
+    suspend fun spectrum(editor: EditorState, track: VocalTrack?, masterTime: Double): VoiceSpectrum? =
+        withContext(Dispatchers.IO) {
+            val project = editor.project
+            if (track == null) {
+                analyzeSpectrum(store.vocal(project), project.info, editor.inspection ?: editor.analysis, masterTime)
+            } else {
+                val analysis = editor.trackAnalyses[track.id] ?: return@withContext null
+                analyzeSpectrum(store.trackAudio(project.id, track.id), track.info, analysis,
+                    track.sync(project.analysisKey).pitchTime(masterTime))
+            }
+        }
+
+    fun inspect(engine: PitchEngine) {
+        val editor = state.value.editor ?: return
+        if (locked()) return
+        if (editor.analysis.engine == engine && editor.analysis.rawF0 != null) {
+            mutable.update { it.copy(editor = editor.copy(inspection = null)) }
+            return
+        }
+        stopPlayback()
+        val project = editor.project
+        work("音程を再解析中") {
+            val result = store.cachedInspection(project, engine) ?: Processing.analyze(store.vocal(project), project.info, engine) {
+                progress("音程を再解析中", it)
+            }.also {
+                currentCoroutineContext().ensureActive()
+                store.writeInspection(project, engine, it)
+            }
+            mutable.update { it.copy(editor = editor.copy(inspection = result)) }
+        }
+    }
+
+    fun addTrack(uri: Uri, role: TrackRole) {
+        val editor = state.value.editor ?: return
+        if (locked()) return
+        if (editor.comparison.tracks.size >= 12) {
+            message("追加できるトラックは12本です")
+            return
+        }
+        stopPlayback()
+        val project = editor.project
+        val trackId = store.newId()
+        work("トラックを読み込み中") {
+            saveJob?.join()
+            var complete = false
+            try {
+                val file = store.trackAudio(project.id, trackId)
+                val name = app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "音声"
+                val info = AudioImport.decode(app, uri, file) { progress("トラックを読み込み中", it) }
+                val count = editor.trackAnalyses.values.sumOf { it.f0.size.toLong() }
+                require(count + info.seconds / 0.012 <= 3_000_000) { "プロジェクトの解析データ上限を超えています" }
+                val vocal = role != TrackRole.BACKING
+                val analysis = Processing.analyze(file, info, detectPitch = vocal) {
+                    progress(if (vocal) "トラックの音程を解析中" else "伴奏の波形を解析中", it)
+                }
+                store.writeTrackAnalysis(project.id, trackId, analysis)
+                val sync = if (!vocal) null else alignVocals(editor.analysis, project.info, analysis, info) {
+                    progress("ボーカルを同期中", it)
+                }
+                val color = comparisonColors[editor.comparison.tracks.size % comparisonColors.size]
+                val track = VocalTrack(trackId, name, role, info, color,
+                    syncBySource = if (sync == null) emptyMap() else mapOf(project.analysisKey to sync))
+                val comparison = editor.comparison.copy(tracks = editor.comparison.tracks + track)
+                currentCoroutineContext().ensureActive()
+                store.saveComparison(project.id, comparison)
+                complete = true
+                mutable.update { session ->
+                    val tracks = editor.trackAnalyses + (trackId to analysis)
+                    session.copy(editor = editor.copy(comparison = comparison, trackAnalyses = tracks), selectedTrack = trackId)
+                }
+            } finally {
+                if (!complete) store.deleteTrack(project.id, trackId)
+            }
+        }
+    }
+
+    fun removeTrack(id: String) {
+        val editor = state.value.editor ?: return
+        if (locked() || editor.comparison.tracks.none { it.id == id }) return
+        stopPlayback()
+        work("トラックを削除中", false) {
+            saveJob?.join()
+            playingJob?.join()
+            val comparison = editor.comparison.copy(tracks = editor.comparison.tracks.filterNot { it.id == id })
+            store.saveComparison(editor.project.id, comparison)
+            store.deleteTrack(editor.project.id, id)
+            mutable.update {
+                it.copy(editor = editor.copy(comparison = comparison, trackAnalyses = editor.trackAnalyses - id),
+                    selectedTrack = if (it.selectedTrack == id) comparison.tracks.firstOrNull()?.id else it.selectedTrack,
+                    comparisonListen = if (it.selectedTrack == id) ComparisonListen.MIX else it.comparisonListen)
+            }
+        }
+    }
+
+    fun selectTrack(id: String) {
+        if (locked() || state.value.selectedTrack == id) return
+        val session = state.value
+        mutable.update { it.copy(selectedTrack = id) }
+        if (session.playing && session.comparisonListen == ComparisonListen.TAKE) play()
+    }
+
+    fun listenToComparison(listen: ComparisonListen) {
+        if (locked() || state.value.comparisonListen == listen) return
+        val playing = state.value.playing
+        mutable.update { it.copy(comparisonListen = listen) }
+        if (playing) play()
+    }
+
+    fun updateTrack(id: String, transform: (VocalTrack) -> VocalTrack) {
+        updateComparison { comparison ->
+            comparison.copy(tracks = comparison.tracks.map { if (it.id == id) transform(it) else it })
+        }
+    }
+
+    fun updateComparison(transform: (ComparisonProject) -> ComparisonProject) {
+        val editor = state.value.editor ?: return
+        if (locked()) return
+        val comparison = transform(editor.comparison)
+        val predecessor = saveJob
+        saveJob = viewModelScope.launch(Dispatchers.IO) {
+            predecessor?.join()
+            try {
+                store.saveComparison(editor.project.id, comparison)
+            } catch (error: Exception) {
+                message("比較設定を保存できません: ${error.message.orEmpty()}")
+            }
+        }
+        val playing = state.value.playing
+        mutable.update { it.copy(editor = editor.copy(comparison = comparison)) }
+        if (playing && state.value.studioMode == StudioMode.COMPARISON) play()
+    }
+
+    fun syncTrack(id: String) {
+        val editor = state.value.editor ?: return
+        val track = editor.comparison.tracks.firstOrNull { it.id == id } ?: return
+        val analysis = editor.trackAnalyses[id] ?: return
+        if (locked()) return
+        stopPlayback()
+        work("ボーカルを同期中") {
+            saveJob?.join()
+            val sync = alignVocals(editor.analysis, editor.project.info, analysis, track.info) {
+                progress("ボーカルを同期中", it)
+            }.copy(anchors = track.sync(editor.project.analysisKey).anchors,
+                confirmedKeyCents = track.sync(editor.project.analysisKey).confirmedKeyCents)
+            val next = editor.comparison.copy(tracks = editor.comparison.tracks.map {
+                if (it.id == id) it.copy(syncBySource = it.syncBySource + (editor.project.analysisKey to sync)) else it
+            })
+            currentCoroutineContext().ensureActive()
+            store.saveComparison(editor.project.id, next)
+            mutable.update { it.copy(editor = editor.copy(comparison = next)) }
+        }
+    }
+
+    fun cycleComparisonSpeed() {
+        if (locked()) return
+        val playing = state.value.playing
+        mutable.update {
+            it.copy(comparisonSpeed = when (it.comparisonSpeed) { 1f -> 0.75f; 0.75f -> 0.5f; else -> 1f })
+        }
+        if (playing) play()
+    }
+
+    fun previewRegion(region: PracticeRegion, listen: ComparisonListen) {
+        val editor = state.value.editor ?: return
+        if (locked()) return
+        val first = (region.start * editor.project.info.rate / editor.analysis.hop).toInt().coerceIn(0, editor.analysis.f0.lastIndex)
+        val last = (region.end * editor.project.info.rate / editor.analysis.hop).toInt().coerceIn(first, editor.analysis.f0.lastIndex)
+        stopPlayback()
+        playhead.value = first.toLong() * editor.analysis.hop
+        mutable.update { it.copy(comparisonListen = listen, loopRange = first..last, looping = true, focusRegion = region) }
+        play()
     }
 
     fun setMix(mix: Mix, save: Boolean = false) {
@@ -504,7 +716,23 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         playingJob = viewModelScope.launch {
             try {
                 previous?.join()
-                val raw = session.compare || session.listen == Listen.ORIGINAL || session.listen == Listen.BACKING
+                val loop = if (!session.looping) null else session.loopRange?.let { range ->
+                    val low = range.first.toLong() * editor.analysis.hop
+                    val high = ((range.last.toLong() + 1) * editor.analysis.hop).coerceAtMost(project.info.frames)
+                    (low until high).takeUnless(LongRange::isEmpty)
+                } ?: if (session.looping) 0L until project.info.frames else null
+                val onPosition: (Long) -> Unit = { if (revision == playRevision) playhead.value = it }
+                val onInterrupted: () -> Unit = { viewModelScope.launch { if (revision == playRevision) stopPlayback() }; Unit }
+                if (session.studioMode == StudioMode.COMPARISON) {
+                    withContext(Dispatchers.IO) {
+                        ComparisonReader(store, project, editor.comparison, session.comparisonListen, session.selectedTrack).use {
+                            Playback.play(app, project.info.copy(channels = 2), start, loop, session.prefs,
+                                it::read, onPosition, onInterrupted, session.comparisonSpeed)
+                        }
+                    }
+                    return@launch
+                }
+                val raw = session.studioMode == StudioMode.ANALYSIS || session.compare || session.listen == Listen.ORIGINAL || session.listen == Listen.BACKING
                 val rendered = if (raw) null else {
                     val target = withContext(Dispatchers.Default) {
                         targetCurve(editor.analysis, editor.project.history.notes, project.info.rate)
@@ -526,17 +754,13 @@ class MainModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
-                val loop = if (!session.looping) null else session.loopRange?.let { range ->
-                    val low = range.first.toLong() * editor.analysis.hop
-                    val high = ((range.last.toLong() + 1) * editor.analysis.hop).coerceAtMost(project.info.frames)
-                    (low until high).takeUnless(LongRange::isEmpty)
-                } ?: if (session.looping) 0L until project.info.frames else null
                 withContext(Dispatchers.IO) {
                     MixReader(store, project, rendered, session.listen).use {
-                        Playback.play(app, project.info, it, start, loop, session.prefs,
-                            { state.value.editor?.project?.mix ?: project.mix },
-                            { frame -> if (revision == playRevision) playhead.value = frame },
-                            { viewModelScope.launch { if (revision == playRevision) stopPlayback() } })
+                        var previousMix = state.value.editor?.project?.mix ?: project.mix
+                        Playback.play(app, project.info, start, loop, session.prefs, { at, count ->
+                            val mix = state.value.editor?.project?.mix ?: project.mix
+                            it.read(at, count, previousMix, mix).also { previousMix = mix }
+                        }, onPosition, onInterrupted)
                     }
                 }
             } catch (error: Exception) {

@@ -1,0 +1,138 @@
+package com.pitchline.android
+
+import java.io.File
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.log10
+import kotlin.math.log2
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+import kotlin.math.sin
+
+data class VoiceSpectrum(
+    val hz: Float,
+    val bins: FloatArray,
+    val binHz: Float,
+    val harmonics: List<Float?>,
+    val centroidHz: Double?,
+    val slopeDbOctave: Double?,
+    val estimatedFormants: List<Int>,
+    val vibrato: VibratoEstimate?,
+)
+
+fun analyzeSpectrum(file: File, info: AudioInfo, analysis: Analysis, time: Double): VoiceSpectrum? {
+    if (time < 0 || time >= info.seconds) return null
+    val length = (info.rate * 0.060).roundToInt()
+    val start = (time * info.rate).roundToLong() - length / 2
+    val low = start.coerceAtLeast(0)
+    val high = minOf(info.frames, start + length)
+    if (high <= low) return null
+    val pcm = FloatArray(length * info.channels)
+    PcmReader(file, info.channels).use {
+        it.read(low, (high - low).toInt()).copyInto(pcm, ((low - start) * info.channels).toInt())
+    }
+    val bins = NativeDsp.magnitudeSpectrum(pcm, info.channels)
+    val binHz = info.rate.toFloat() / (2 * (bins.size - 1))
+    val center = (time * info.rate / analysis.hop).roundToInt().coerceIn(0, analysis.f0.lastIndex)
+    val hz = analysis.f0[center]
+    val maximum = bins.max()
+    if (maximum < 0.000025f) return null
+    val amplitudes = if (hz <= 0 || analysis.confidence[center] < 0.75f) emptyList() else (1..16).map { harmonic ->
+        val peak = hz * harmonic / binHz
+        val radius = (maxOf(1.5f * binHz, 0.02f * harmonic * hz) / binHz)
+        if (peak + radius >= bins.lastIndex) null else {
+            val first = maxOf(1, (peak - radius).roundToInt())
+            val last = minOf(bins.lastIndex, (peak + radius).roundToInt())
+            (first..last).maxOfOrNull { bins[it] }?.takeIf { it > maximum * 0.001f }
+        }
+    }
+    val fundamental = amplitudes.firstOrNull()
+    val harmonics = amplitudes.map { if (it == null || fundamental == null) null else 20f * log10(it / fundamental) }
+    var total = 0.0
+    var weighted = 0.0
+    for (i in 1 until bins.size) {
+        val magnitude = bins[i]
+        if (magnitude < maximum * 0.001f) continue
+        val power = magnitude.toDouble() * magnitude
+        total += power
+        weighted += power * i * binHz
+    }
+    val points = harmonics.mapIndexedNotNull { i, db -> db?.let { log2(i + 1.0) to it.toDouble() } }
+    val slope = if (points.size < 4) null else {
+        val x = points.map { it.first }.average()
+        val y = points.map { it.second }.average()
+        points.sumOf { (a, b) -> (a - x) * (b - y) } / points.sumOf { (a, _) -> (a - x) * (a - x) }
+    }
+    val formants = if (hz in 70f..330f && analysis.confidence[center] >= 0.82f && info.rate >= 10000) {
+        estimateFormants(pcm, info.channels, info.rate)
+    } else emptyList()
+    return VoiceSpectrum(hz, bins, binHz, harmonics, if (total > 0) weighted / total else null, slope,
+        formants, vibratoAround(analysis, center, info.rate))
+}
+
+private fun vibratoAround(analysis: Analysis, center: Int, rate: Int): VibratoEstimate? {
+    val pitch = analysis.f0[center].takeIf { it > 0 }?.let(::midi) ?: return null
+    val reach = (rate * 1.2 / analysis.hop).roundToInt()
+    fun stable(index: Int) = analysis.f0[index] > 0 && abs(midi(analysis.f0[index]) - pitch) < 1.5
+    var first = center
+    var last = center
+    while (first > maxOf(0, center - reach) && stable(first - 1)) first--
+    while (last < minOf(analysis.f0.lastIndex, center + reach) && stable(last + 1)) last++
+    return estimateVibrato(Note(0, first, last + 1, pitch), analysis, rate)
+}
+
+private fun estimateFormants(input: FloatArray, channels: Int, rate: Int): List<Int> {
+    val order = 12
+    val targetRate = 10000
+    val frames = input.size / channels
+    val channel = if (channels == 1) 0 else {
+        val balance = (0 until frames).sumOf {
+            val left = input[2 * it].toDouble()
+            val right = input[2 * it + 1].toDouble()
+            left * left - right * right
+        }
+        if (balance >= 0) 0 else 1
+    }
+    val mono = FloatArray(frames) { input[it * channels + channel] }
+    val samples = NativeDsp.resample(mono, 1, rate, targetRate, 0.0, (frames.toDouble() * targetRate / rate).toInt())
+    val windowed = DoubleArray(samples.size) { i ->
+        (samples[i] - 0.96 * samples.getOrElse(i - 1) { 0f }) * (0.54 - 0.46 * cos(2 * PI * i / (samples.size - 1)))
+    }
+    val correlation = DoubleArray(order + 1) { lag ->
+        (lag until windowed.size).sumOf { windowed[it] * windowed[it - lag] }
+    }
+    var power = correlation[0]
+    if (power < 1e-9) return emptyList()
+    val coefficients = DoubleArray(order + 1).apply { this[0] = 1.0 }
+    for (step in 1..order) {
+        val sum = (1 until step).sumOf { coefficients[it] * correlation[step - it] }
+        val reflection = -(correlation[step] + sum) / power
+        if (abs(reflection) >= 0.99) return emptyList()
+        val previous = coefficients.copyOf()
+        for (i in 1 until step) coefficients[i] = previous[i] + reflection * previous[step - i]
+        coefficients[step] = reflection
+        power *= 1 - reflection * reflection
+    }
+    val resolution = 25
+    val response = DoubleArray(targetRate / 2 / resolution) { bin ->
+        val theta = 2 * PI * bin * resolution / targetRate
+        val real = coefficients.indices.sumOf { coefficients[it] * cos(it * theta) }
+        val imaginary = coefficients.indices.sumOf { coefficients[it] * sin(it * theta) }
+        -10 * log10((real * real + imaginary * imaginary).coerceAtLeast(1e-10))
+    }
+    val minima = listOf(180, 550, 1400)
+    val maxima = listOf(1100, 3000, 4200)
+    val estimates = ArrayList<Int>(3)
+    for (i in minima.indices) {
+        val first = ceil(maxOf(minima[i], (estimates.lastOrNull() ?: 0) + 240).toDouble() / resolution).toInt()
+        val last = minOf(response.size - 5, maxima[i] / resolution)
+        val peak = (first..last).firstOrNull { j ->
+            response[j] > response[j - 1] && response[j] >= response[j + 1] &&
+                response[j] - maxOf(response[j - 4], response[j + 4]) >= 1.0
+        } ?: break
+        estimates += peak * resolution
+    }
+    return estimates
+}

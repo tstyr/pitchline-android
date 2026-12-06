@@ -14,6 +14,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -41,6 +42,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
@@ -54,6 +59,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
@@ -98,18 +106,30 @@ import kotlin.math.roundToInt
 
 private val accent = Color(0xFFF0A56C)
 private val aqua = Color(0xFF7AD7C3)
-private val dim = Color(0xFFA0A6B2)
-private val line = Color(0xFF33363E)
-private val panel = Color(0xFF202329)
+private val dim: Color @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
+private val line: Color @Composable get() = MaterialTheme.colorScheme.outline
+private val panel: Color @Composable get() = MaterialTheme.colorScheme.surface
 private val base = Color(0xFF15171B)
 private val shape = RoundedCornerShape(6.dp)
 private val palette = darkColorScheme(
     primary = accent, onPrimary = Color(0xFF29180D),
     secondary = aqua, onSecondary = Color(0xFF072820),
     background = base, onBackground = Color(0xFFF1F1F2),
-    surface = panel, onSurface = Color(0xFFF1F1F2),
-    surfaceVariant = Color(0xFF282B33), onSurfaceVariant = dim, outline = line,
+    surface = Color(0xFF202329), onSurface = Color(0xFFF1F1F2),
+    surfaceVariant = Color(0xFF282B33), onSurfaceVariant = Color(0xFFA0A6B2), outline = Color(0xFF33363E),
 )
+
+private val lightPalette = lightColorScheme(
+    primary = Color(0xFF843C17), onPrimary = Color.White,
+    secondary = Color(0xFF176658), onSecondary = Color.White,
+    background = Color(0xFFF9F7F3), surface = Color(0xFFF1EEE8),
+    onSurface = Color(0xFF24242A), onSurfaceVariant = Color(0xFF505463), outline = Color(0xFFBFC2CA),
+)
+
+private enum class Destination(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector) {
+    HOME("ホーム", Icons.Default.Home), STUDIO("スタジオ", Icons.Default.Build),
+    TRAINING("トレーニング", Icons.Default.Star), LIBRARY("ライブラリ", Icons.AutoMirrored.Filled.List),
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -125,6 +145,13 @@ private fun Pitchline(model: MainModel = viewModel()) {
     val session by model.state.collectAsStateWithLifecycle()
     var dialog by rememberSaveable { mutableStateOf("") }
     var cutterOpen by rememberSaveable { mutableStateOf(false) }
+    var destination by rememberSaveable { mutableStateOf(Destination.HOME) }
+    var fullscreen by rememberSaveable { mutableStateOf(false) }
+    var trackRole by rememberSaveable { mutableStateOf(TrackRole.TAKE) }
+    var practice by remember { mutableStateOf<PracticeSeed?>(null) }
+    val trackPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.addTrack(uri, trackRole)
+    }
     var exportSource by rememberSaveable { mutableStateOf(ExportSource.MIX) }
     var exportFormat by rememberSaveable { mutableStateOf(ExportFormat.WAV) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -144,24 +171,91 @@ private fun Pitchline(model: MainModel = viewModel()) {
         requestedModel = null
         requestedImport = false
     }
-    val open: () -> Unit = { picker.launch(arrayOf("audio/*", "application/ogg", "application/x-flac")) }
+    val audioTypes = arrayOf("audio/*", "application/ogg", "application/x-flac")
+    val open: () -> Unit = { picker.launch(audioTypes) }
     val locked = session.work != null || session.separation != null
-    BackHandler(dialog.isNotEmpty() || session.editor != null) {
-        if (dialog.isNotEmpty()) dialog = "" else if (!locked) model.home()
+    val editorId = session.editor?.project?.id
+    LaunchedEffect(editorId) { if (editorId != null) destination = Destination.STUDIO }
+    val leaveEditor = {
+        model.home()
+        destination = Destination.HOME
+        fullscreen = false
+    }
+    BackHandler(!cutterOpen && (dialog.isNotEmpty() || fullscreen || destination != Destination.HOME)) {
+        when {
+            dialog.isNotEmpty() -> dialog = ""
+            fullscreen -> fullscreen = false
+            !locked && destination == Destination.STUDIO && session.editor != null -> leaveEditor()
+            !locked -> destination = Destination.HOME
+        }
     }
     DisposableEffect(Unit) {
         onDispose { model.finishGesture() }
     }
-    val scheme = if (session.prefs.highContrast) palette.copy(background = Color(0xFF0A0A0B),
-        surface = Color(0xFF17181B), onSurface = Color.White, onSurfaceVariant = Color(0xFFCDD0D7)) else palette
+    val dark = when (session.prefs.theme) {
+        AppTheme.SYSTEM -> isSystemInDarkTheme()
+        AppTheme.DARK -> true
+        AppTheme.LIGHT -> false
+    }
+    val scheme = when {
+        dark && session.prefs.highContrast -> palette.copy(background = Color(0xFF0A0A0B),
+            surface = Color(0xFF17181B), onSurface = Color.White, onSurfaceVariant = Color(0xFFCDD0D7))
+        dark -> palette
+        session.prefs.highContrast -> lightPalette.copy(background = Color.White, onSurface = Color.Black,
+            onSurfaceVariant = Color(0xFF25252B))
+        else -> lightPalette
+    }
     MaterialTheme(colorScheme = scheme) {
         Surface(Modifier.fillMaxSize(), color = scheme.background) {
             Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                 Column(Modifier.fillMaxSize()) {
                     val editor = session.editor
-                    if (cutterOpen) CutterScreen(onClose = { cutterOpen = false })
-                    else if (editor == null) Home(session, !locked, open, model::open, onSettings = { dialog = "settings" }, onCutter = { cutterOpen = true })
-                    else Editor(session, editor, model, !locked, setDialog = { dialog = it })
+                    if (cutterOpen) {
+                        CutterScreen(onClose = { cutterOpen = false })
+                    } else {
+                        Column(Modifier.weight(1f)) {
+                            when (destination) {
+                                Destination.HOME, Destination.LIBRARY -> Home(
+                                    session, !locked, { model.setStudioMode(StudioMode.EDIT); open() },
+                                    { id ->
+                                        model.setStudioMode(StudioMode.EDIT)
+                                        if (editor?.project?.id == id) destination = Destination.STUDIO else model.open(id)
+                                    },
+                                    onSettings = { dialog = "settings" }, onCutter = { model.pause(); cutterOpen = true },
+                                    onAnalyze = { model.setStudioMode(StudioMode.ANALYSIS); open() },
+                                    onCompare = { model.setStudioMode(StudioMode.COMPARISON); open() },
+                                    onTrain = { model.pause(); destination = Destination.TRAINING },
+                                    library = destination == Destination.LIBRARY,
+                                )
+                                Destination.STUDIO -> if (editor != null) {
+                                    Editor(session, editor, model, !locked, { dialog = it }, leaveEditor, fullscreen,
+                                        { fullscreen = !fullscreen },
+                                        { role -> trackRole = role; trackPicker.launch(audioTypes) },
+                                        { seed -> model.pause(); practice = seed; destination = Destination.TRAINING })
+                                } else {
+                                    Home(session, !locked, { model.setStudioMode(StudioMode.EDIT); open() }, model::open,
+                                        { dialog = "settings" }, { cutterOpen = true },
+                                        { model.setStudioMode(StudioMode.ANALYSIS); open() },
+                                        { model.setStudioMode(StudioMode.COMPARISON); open() },
+                                        { destination = Destination.TRAINING }, library = false)
+                                }
+                                Destination.TRAINING -> EarTrainingScreen(practice) { practice = null }
+                            }
+                        }
+                        if (!fullscreen) NavigationBar(containerColor = scheme.surface) {
+                            Destination.entries.forEach { target ->
+                                NavigationBarItem(selected = target == destination, enabled = !locked,
+                                    icon = { Icon(target.icon, contentDescription = null) }, label = { Text(target.label, maxLines = 1) },
+                                    onClick = {
+                                        if (target != Destination.STUDIO) {
+                                            model.finishGesture()
+                                            model.pause()
+                                        }
+                                        destination = target
+                                    }, modifier = Modifier.testTag("nav-${target.name.lowercase()}"))
+                            }
+                        }
+                    }
                 }
                 val progress = session.separation?.let { WorkStatus(it.text, it.percent) } ?: session.work
                 if (progress != null) {
@@ -241,9 +335,10 @@ private fun Pitchline(model: MainModel = viewModel()) {
 @Composable
 private fun Home(
     session: Session, enabled: Boolean, onOpen: () -> Unit, onProject: (String) -> Unit, onSettings: () -> Unit, onCutter: () -> Unit,
+    onAnalyze: () -> Unit, onCompare: () -> Unit, onTrain: () -> Unit, library: Boolean,
 ) {
     Row(Modifier.fillMaxWidth().height(57.dp).padding(horizontal = 17.dp), verticalAlignment = Alignment.CenterVertically) {
-        Brand()
+        if (library) Label("ライブラリ", fontSize = 20.sp, fontWeight = FontWeight.SemiBold) else Brand()
         Spacer(Modifier.weight(1f))
         IconButton(onSettings) { Icon(Icons.Default.Settings, "設定", tint = dim) }
     }
@@ -254,17 +349,24 @@ private fun Home(
             contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 24.dp, bottom = 22.dp),
         ) {
             item {
-                Label("新規プロジェクト", fontSize = 23.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(14.dp))
-                Button(onOpen, enabled = enabled, shape = shape, modifier = Modifier.height(45.dp).testTag("open-audio")) {
-                    Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(7.dp))
-                    Label("音声ファイルを開く")
+                if (!library) {
+                    Label("新規プロジェクト", fontSize = 23.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(14.dp))
+                    Button(onOpen, enabled = enabled, shape = shape, modifier = Modifier.height(45.dp).testTag("open-audio")) {
+                        Icon(Icons.Default.Add, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Label("音声ファイルを開く")
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(onCutter, enabled = enabled, modifier = Modifier.testTag("open-cutter")) { Label("オーディオカッター · 長時間音声を切り出す") }
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        TextButton(onAnalyze, enabled = enabled) { Label("歌唱分析") }
+                        TextButton(onCompare, enabled = enabled) { Label("ボーカル比較") }
+                        TextButton(onTrain, enabled = enabled) { Label("音感トレーニング") }
+                    }
+                    Spacer(Modifier.height(12.dp))
                 }
-                Spacer(Modifier.height(10.dp))
-                OutlinedButton(onCutter, enabled = enabled, modifier = Modifier.testTag("open-cutter")) { Label("オーディオカッター · 長時間音声を切り出す") }
-                Spacer(Modifier.height(24.dp))
-                Label("最近のプロジェクト", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = dim)
+                Label(if (library) "編集・比較プロジェクト" else "最近のプロジェクト", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = dim)
                 Spacer(Modifier.height(9.dp))
                 Divider()
                 if (session.recent.isEmpty()) Label("プロジェクトはまだありません", color = dim, fontSize = 13.sp,
@@ -299,6 +401,8 @@ private fun Brand() {
 @Composable
 private fun androidx.compose.foundation.layout.ColumnScope.Editor(
     session: Session, editor: EditorState, model: MainModel, enabled: Boolean, setDialog: (String) -> Unit,
+    onExit: () -> Unit, fullscreen: Boolean, toggleFullscreen: () -> Unit, addTrack: (TrackRole) -> Unit,
+    train: (PracticeSeed) -> Unit,
 ) {
     val project = editor.project
     val analysis = editor.analysis
@@ -306,12 +410,24 @@ private fun androidx.compose.foundation.layout.ColumnScope.Editor(
     var wave by rememberSaveable { mutableStateOf(true) }
     var snap by rememberSaveable { mutableStateOf(false) }
     var inspector by rememberSaveable { mutableStateOf(true) }
+    val mode = session.studioMode
+    var analysisGraph by rememberSaveable(project.id) { mutableStateOf(StudioGraph.PITCH) }
+    var comparisonGraph by rememberSaveable(project.id) { mutableStateOf(StudioGraph.PITCH) }
+    var raw by rememberSaveable(project.id) { mutableStateOf(false) }
+    var adjustKey by rememberSaveable(project.id) { mutableStateOf(true) }
+    var readTool by rememberSaveable { mutableStateOf(RollTool.SELECT) }
+    val graph = when (mode) {
+        StudioMode.EDIT -> StudioGraph.PITCH
+        StudioMode.ANALYSIS -> analysisGraph
+        StudioMode.COMPARISON -> comparisonGraph
+    }
+    val viewport = rememberRollViewport(project)
     var noteMenu by remember { mutableStateOf(false) }
     var sources by remember { mutableStateOf(false) }
     val selected = remember(editor.selected, project.history.notes) { project.history.notes.filter { it.id in editor.selected } }
     val playhead = model.position.collectAsState()
     Row(Modifier.fillMaxWidth().height(54.dp).padding(end = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconButton(model::home, enabled = enabled) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "ホーム") }
+        IconButton(onExit, enabled = enabled) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "ホーム") }
         Column(Modifier.weight(1f).padding(end = 7.dp)) {
             Label(project.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val audio = project.info
@@ -319,7 +435,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.Editor(
             Mono("${timeLabel(audio.seconds)}  ·  ${(audio.rate / 1000f).toString().removeSuffix(".0")} kHz  ·  ${audio.channels}ch$tempo",
                 color = dim, size = 10)
         }
-        Box {
+        if (!fullscreen) Box {
             SmallAction(if (project.source == "original") "原曲" else SeparationMode.entries.firstOrNull { it.key == project.source }?.label.orEmpty(),
                 enabled, active = project.activeStems != null, description = "編集ソースを選択") { sources = true }
             DropdownMenu(sources, { sources = false }, containerColor = panel) {
@@ -330,10 +446,20 @@ private fun androidx.compose.foundation.layout.ColumnScope.Editor(
                 DropdownMenuItem(text = { Label("ボーカル分離…") }, onClick = { sources = false; setDialog("separate") })
             }
         }
-        IconButton({ setDialog("settings") }) { Icon(Icons.Default.Settings, "設定", tint = dim) }
+        if (!fullscreen) IconButton({ setDialog("settings") }) { Icon(Icons.Default.Settings, "設定", tint = dim) }
+        SmallAction(if (fullscreen) "全画面を閉じる" else "全画面", enabled, fullscreen, click = toggleFullscreen)
     }
     Divider()
-    Row(Modifier.fillMaxWidth().height(44.dp).padding(end = 4.dp),
+    if (!fullscreen) {
+        Row(Modifier.fillMaxWidth().height(38.dp).padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            StudioMode.entries.forEach { item ->
+                SmallAction(item.label, enabled, mode == item, description = "${item.label}モード") { model.setStudioMode(item) }
+            }
+        }
+        Divider()
+    }
+    if (!fullscreen && mode == StudioMode.EDIT) Row(Modifier.fillMaxWidth().height(44.dp).padding(end = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -375,14 +501,34 @@ private fun androidx.compose.foundation.layout.ColumnScope.Editor(
             }
         }
     }
+    if (!fullscreen && mode != StudioMode.EDIT) {
+        Row(Modifier.fillMaxWidth().height(40.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            StudioGraph.entries.filter { it != StudioGraph.ERROR || mode == StudioMode.COMPARISON }.forEach { item ->
+                SmallAction(item.label, enabled, item == graph) {
+                    if (mode == StudioMode.ANALYSIS) analysisGraph = item else comparisonGraph = item
+                }
+            }
+            SmallAction("範囲", enabled, readTool == RollTool.RANGE) {
+                readTool = if (readTool == RollTool.RANGE) RollTool.SELECT else RollTool.RANGE
+            }
+            if (mode == StudioMode.ANALYSIS) SmallAction("生のF0", enabled, raw) { raw = !raw }
+            else SmallAction("キー差補正", enabled, adjustKey) { adjustKey = !adjustKey }
+        }
+        Divider()
+        if (mode == StudioMode.ANALYSIS) AnalysisBar(editor, model, enabled)
+        else ComparisonBar(session, editor, model, enabled, addTrack, train)
+    }
     Divider()
     BoxWithConstraints(Modifier.weight(1f)) {
         val landscape = maxWidth > maxHeight && maxWidth > 650.dp
         val tight = maxHeight < 410.dp
-        val show = inspector && selected.isNotEmpty()
+        val show = !fullscreen && mode == StudioMode.EDIT && inspector && selected.isNotEmpty()
+        val currentTool = if (mode == StudioMode.EDIT) tool else readTool
         if (landscape) {
             Row(Modifier.fillMaxSize()) {
-                PianoRoll(editor, playhead, model, tool, snap, wave, session.loopRange, enabled, true,
+                PianoRoll(editor, playhead, model, currentTool, snap, wave && graph == StudioGraph.PITCH, session.loopRange, enabled, true,
+                    viewport, mode, graph, raw, session.selectedTrack, adjustKey, session.focusRegion,
                     Modifier.weight(1f).fillMaxHeight().testTag("piano-roll"))
                 if (show) {
                     Spacer(Modifier.width(1.dp).fillMaxHeight().background(line))
@@ -391,7 +537,8 @@ private fun androidx.compose.foundation.layout.ColumnScope.Editor(
             }
         } else {
             Column(Modifier.fillMaxSize()) {
-                PianoRoll(editor, playhead, model, tool, snap, wave, session.loopRange, enabled, tight,
+                PianoRoll(editor, playhead, model, currentTool, snap, wave && graph == StudioGraph.PITCH, session.loopRange, enabled, tight,
+                    viewport, mode, graph, raw, session.selectedTrack, adjustKey, session.focusRegion,
                     Modifier.weight(1f).fillMaxWidth().testTag("piano-roll"))
                 if (show) {
                     Divider()
@@ -414,10 +561,18 @@ private fun Transport(
             Mono(timeLabel(playhead.value.toDouble() / project.info.rate, true), color = Color(0xFFFFD9A5), size = 13)
             Mono("  /  ${timeLabel(project.info.seconds)}", color = dim, size = 11)
             Spacer(Modifier.weight(1f))
-            SmallAction(if (session.compare) "A  原音" else "B  編集後", enabled, session.compare,
-                description = "原音と編集の A/B 切替", minHeight = 26) { model.toggleCompare() }
-            SmallAction(session.listen.label, enabled, active = session.listen != Listen.MIX,
-                description = "再生ソースとミキサー", minHeight = 26) { setDialog("mix") }
+            if (session.studioMode == StudioMode.COMPARISON) {
+                ComparisonListen.entries.forEach { source ->
+                    val label = if (source == ComparisonListen.TAKE) "B 録音" else source.label
+                    SmallAction(label, enabled && (source != ComparisonListen.TAKE || session.selectedTrack != null),
+                        session.comparisonListen == source, minHeight = 26) { model.listenToComparison(source) }
+                }
+            } else if (session.studioMode == StudioMode.EDIT) {
+                SmallAction(if (session.compare) "A  原音" else "B  編集後", enabled, session.compare,
+                    description = "原音と編集の A/B 切替", minHeight = 26) { model.toggleCompare() }
+                SmallAction(session.listen.label, enabled, active = session.listen != Listen.MIX,
+                    description = "再生ソースとミキサー", minHeight = 26) { setDialog("mix") }
+            }
         }
         Row(Modifier.fillMaxWidth().height(49.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 7.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -425,12 +580,18 @@ private fun Transport(
             TransportButton(if (session.playing) TransportIcon.STOP else TransportIcon.PLAY,
                 if (session.playing) "停止" else "再生", enabled || session.playing, primary = true, onClick = model::togglePlay)
             TransportButton(TransportIcon.LOOP, "範囲ループ", enabled, session.looping, onClick = model::toggleLoop)
-            Spacer(Modifier.width(2.dp))
-            TransportButton(TransportIcon.UNDO, "元に戻す", enabled && project.history.undo.isNotEmpty()) { model.undo(false) }
-            TransportButton(TransportIcon.REDO, "やり直す", enabled && project.history.redo.isNotEmpty()) { model.undo(true) }
-            Spacer(Modifier.width(2.dp))
-            TransportButton(TransportIcon.MIX, "ミキサー", enabled) { setDialog("mix") }
-            TransportButton(TransportIcon.EXPORT, "書き出し", enabled) { setDialog("export") }
+            if (session.studioMode == StudioMode.COMPARISON) {
+                SmallAction("${session.comparisonSpeed.toString().removeSuffix(".0")}×", enabled,
+                    description = "比較再生速度", click = model::cycleComparisonSpeed)
+            }
+            if (session.studioMode == StudioMode.EDIT) {
+                Spacer(Modifier.width(2.dp))
+                TransportButton(TransportIcon.UNDO, "元に戻す", enabled && project.history.undo.isNotEmpty()) { model.undo(false) }
+                TransportButton(TransportIcon.REDO, "やり直す", enabled && project.history.redo.isNotEmpty()) { model.undo(true) }
+                Spacer(Modifier.width(2.dp))
+                TransportButton(TransportIcon.MIX, "ミキサー", enabled) { setDialog("mix") }
+                TransportButton(TransportIcon.EXPORT, "書き出し", enabled) { setDialog("export") }
+            }
         }
     }
 }
@@ -520,6 +681,9 @@ private fun SettingsDialog(prefs: Preferences, model: MainModel, unlocked: Boole
                 MenuField("音声出力", prefs.route.label, AudioRoute.entries, AudioRoute::label) {
                     model.settings(prefs.copy(route = it))
                 }
+                MenuField("テーマ", prefs.theme.label, AppTheme.entries, AppTheme::label) {
+                    model.settings(prefs.copy(theme = it))
+                }
                 SettingSwitch("高コントラスト", prefs.highContrast) { model.settings(prefs.copy(highContrast = it)) }
                 Divider()
                 TextButton(models, enabled = unlocked) { Label("分離モデル管理") }
@@ -529,7 +693,7 @@ private fun SettingsDialog(prefs: Preferences, model: MainModel, unlocked: Boole
 }
 
 @Composable
-private fun SettingSwitch(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
+fun SettingSwitch(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().height(54.dp), verticalAlignment = Alignment.CenterVertically) {
         Label(label, Modifier.weight(1f), fontSize = 13.sp)
         Switch(checked = value, onCheckedChange = onChange, modifier = Modifier.semantics { contentDescription = label })
@@ -660,7 +824,7 @@ private fun ExportDialog(project: Project, close: () -> Unit, onExport: (ExportS
 }
 
 @Composable
-private fun <T> MenuField(label: String, selected: String, choices: List<T>, name: (T) -> String, change: (T) -> Unit) {
+fun <T> MenuField(label: String, selected: String, choices: List<T>, name: (T) -> String, change: (T) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
         Label(label, Modifier.weight(1f), fontSize = 13.sp)
@@ -711,8 +875,8 @@ private fun Label(
 }
 
 @Composable
-private fun Mono(text: String, color: Color = dim, size: Int = 11) {
-    Label(text, color = color, fontSize = size.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
+private fun Mono(text: String, color: Color = Color.Unspecified, size: Int = 11) {
+    Label(text, color = if (color == Color.Unspecified) dim else color, fontSize = size.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable

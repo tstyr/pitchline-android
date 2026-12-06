@@ -4,10 +4,14 @@ object NativeDsp {
     init { System.loadLibrary("pitchline") }
 
     external fun detect(input: FloatArray, channels: Int, rate: Int, hop: Int, first: Int, count: Int): FloatArray
+    external fun trackPitch(
+        input: FloatArray, channels: Int, rate: Int, hop: Int, first: Int, count: Int, precise: Boolean,
+    ): FloatArray
     external fun resynthesize(
         input: FloatArray, channels: Int, rate: Int, hop: Int, origin: Int,
         f0: FloatArray, cents: FloatArray, formant: FloatArray,
     ): FloatArray
+    external fun magnitudeSpectrum(input: FloatArray, channels: Int): FloatArray
     external fun resample(
         input: FloatArray, channels: Int, sourceRate: Int, destinationRate: Int,
         first: Double, outputFrames: Int,

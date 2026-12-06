@@ -1,9 +1,11 @@
 #include "dsp.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <limits>
+#include <stdexcept>
 
 namespace pitchline {
 namespace {
@@ -131,6 +133,139 @@ std::vector<Pitch> detect(const float* audio, int frames, int channels, int rate
     return result;
 }
 
+std::vector<PitchEstimate> trackPitch(const float* audio, int frames, int channels, int rate, int hop,
+                                      int first, int count, bool precise) {
+    if (frames <= 0 || channels < 1 || channels > 2 || rate < 8000 || hop <= 0 || count < 0) {
+        throw std::invalid_argument("Invalid pitch analysis parameters");
+    }
+    constexpr int states = 9; // unvoiced plus the eight strongest period candidates
+    struct Candidate {
+        Pitch pitch;
+        float cost = 0;
+        float semitones = 0;
+    };
+    const int stride = std::max(1, rate / 11500);
+    const double reducedRate = static_cast<double>(rate) / stride;
+    const int reducedFrames = (frames + stride - 1) / stride;
+    std::vector<std::array<float, 2>> reduced(reducedFrames);
+    for (int i = 0; i < reducedFrames; ++i) {
+        for (int d = 1 - stride; d < stride; ++d) {
+            const int j = std::clamp(i * stride + d, 0, frames - 1);
+            for (int c = 0; c < channels; ++c) reduced[i][c] += audio[j * channels + c] * (stride - std::abs(d));
+        }
+        for (int c = 0; c < channels; ++c) reduced[i][c] /= stride * stride;
+    }
+    const int minLag = std::max(2, static_cast<int>(reducedRate / 1500));
+    const int maxLag = static_cast<int>(std::ceil(reducedRate / 65));
+    const int maximumWidth = static_cast<int>(reducedRate * 0.032);
+    const int radius = (maximumWidth + maxLag + 3) / 2 + 1;
+    std::vector<float> window(2 * radius + 1);
+    std::vector<double> curve(maxLag + 2, 1);
+    std::vector<PitchEstimate> output(count);
+    std::vector<std::array<Candidate, states>> lattice(precise ? count : 0);
+    std::vector<std::array<unsigned char, states>> previous(precise ? count : 0);
+    std::array<float, states> costs{};
+    for (int n = 0; n < count; ++n) {
+        const int center = (first + n * hop + stride / 2) / stride;
+        const auto sample = [&](int i) {
+            return i >= 0 && i < reducedFrames ? reduced[i] : std::array<float, 2>{};
+        };
+        double leftEnergy = 0, rightEnergy = 0, mixEnergy = 0;
+        const int core = std::max(1, static_cast<int>(reducedRate * 0.006));
+        for (int i = center - core; i <= center + core; ++i) {
+            const auto values = sample(i);
+            leftEnergy += values[0] * values[0];
+            rightEnergy += values[1] * values[1];
+            const float sum = values[0] + values[1];
+            mixEnergy += 0.25 * sum * sum;
+        }
+        const double strongest = std::max(leftEnergy, rightEnergy);
+        const int channel = channels == 1 ? 0 :
+            (mixEnergy < 0.15 * strongest ? (leftEnergy >= rightEnergy ? 0 : 1) : -1);
+        std::array<Candidate, states> row{};
+        const double rms = std::sqrt(strongest / (2 * core + 1));
+        const float unvoicedCost = static_cast<float>(0.32 + 0.035 * std::clamp(std::log10(std::max(rms, 1e-7)) + 3, -2.0, 1.0));
+        row[0].cost = rms < 0.00012 ? 0 : unvoicedCost;
+        for (int i = 1; i < states; ++i) row[i].cost = std::numeric_limits<float>::infinity();
+        int used = 1;
+        if (rms >= 0.00012) {
+            for (int i = -radius; i <= radius; ++i) {
+                const auto values = sample(center + i);
+                window[i + radius] = channel >= 0 ? values[channel] : 0.5f * (values[0] + values[1]);
+            }
+            double sum = 0;
+            for (int lag = 1; lag <= maxLag + 1; ++lag) {
+                // About 24 ms at high F0, up to 32 ms for low voices.
+                const int width = std::clamp(2 * lag, static_cast<int>(reducedRate * 0.024), maximumWidth);
+                const int begin = radius - (width + lag) / 2;
+                double squared = 0;
+                for (int i = begin; i < begin + width; ++i) {
+                    const float delta = window[i] - window[i + lag];
+                    squared += delta * delta;
+                }
+                const double difference = squared / width;
+                sum += difference;
+                curve[lag] = sum > 1e-15 ? difference * lag / sum : 1.0;
+            }
+            for (int lag = minLag; lag <= maxLag; ++lag) {
+                const double left = curve[lag - 1], middle = curve[lag], right = curve[lag + 1];
+                if (middle > left || middle > right || middle > 0.46) continue;
+                const double curvature = left - 2 * middle + right;
+                const double correction = curvature > 1e-9 ? std::clamp(0.5 * (left - right) / curvature, -0.5, 0.5) : 0;
+                const double mismatch = std::max(0.0, middle - 0.5 * curvature * correction * correction);
+                const double period = lag + correction;
+                const auto hz = static_cast<float>(reducedRate / period);
+                if (hz < 67 || hz > 1450 || mismatch > 0.36) continue;
+                // Prefer the shortest period when repeated periods fit nearly equally well.
+                const auto cost = static_cast<float>(mismatch + 0.034 * std::log2(period / minLag));
+                if (cost >= row.back().cost) continue;
+                int index = std::min(used++, states - 1);
+                used = std::min(used, states);
+                while (index > 1 && cost < row[index - 1].cost) {
+                    row[index] = row[index - 1];
+                    --index;
+                }
+                row[index] = {{hz, static_cast<float>(1 - mismatch)}, cost, 12 * std::log2(hz)};
+            }
+        }
+        output[n].raw = row[row[1].cost < row[0].cost ? 1 : 0].pitch;
+        if (!precise) {
+            output[n].selected = output[n].raw;
+            continue;
+        }
+        lattice[n] = row;
+        if (n == 0) {
+            for (int j = 0; j < states; ++j) costs[j] = row[j].cost;
+            continue;
+        }
+        std::array<float, states> next;
+        next.fill(std::numeric_limits<float>::infinity());
+        for (int j = 0; j < used; ++j) {
+            for (int k = 0; k < states && std::isfinite(lattice[n - 1][k].cost); ++k) {
+                const float jump = std::abs(row[j].semitones - lattice[n - 1][k].semitones);
+                // Cap the cost of real leaps. Never replace a candidate with an interpolated pitch.
+                const float transition = j == 0 || k == 0 ? (j == k ? 0.0f : 0.12f)
+                    : std::min(0.175f, 0.030f * jump);
+                const float candidate = costs[k] + transition + row[j].cost;
+                if (candidate < next[j]) {
+                    next[j] = candidate;
+                    previous[n][j] = static_cast<unsigned char>(k);
+                }
+            }
+        }
+        const float offset = *std::min_element(next.begin(), next.end());
+        for (int j = 0; j < states; ++j) costs[j] = next[j] - offset;
+    }
+    if (precise && count > 0) {
+        int chosen = static_cast<int>(std::min_element(costs.begin(), costs.end()) - costs.begin());
+        for (int n = count - 1; n >= 0; --n) {
+            output[n].selected = lattice[n][chosen].pitch;
+            chosen = previous[n][chosen];
+        }
+    }
+    return output;
+}
+
 std::vector<float> resynthesize(const float* audio, int frames, int channels, int rate, int hop,
                                 int origin, const float* f0, const float* cents, const float* formant, int count) {
     std::vector<float> out(audio, audio + frames * channels);
@@ -139,6 +274,18 @@ std::vector<float> resynthesize(const float* audio, int frames, int channels, in
     std::vector<float> mono(frames);
     for (int i = 0; i < frames; ++i) {
         for (int c = 0; c < channels; ++c) mono[i] += audio[i * channels + c] / channels;
+    }
+    if (channels == 2) {
+        double mixEnergy = 0, leftEnergy = 0, rightEnergy = 0;
+        for (int i = 0; i < frames; ++i) {
+            mixEnergy += mono[i] * mono[i];
+            leftEnergy += audio[2 * i] * audio[2 * i];
+            rightEnergy += audio[2 * i + 1] * audio[2 * i + 1];
+        }
+        if (mixEnergy < 0.15 * std::max(leftEnergy, rightEnergy)) {
+            const int channel = leftEnergy >= rightEnergy ? 0 : 1;
+            for (int i = 0; i < frames; ++i) mono[i] = audio[2 * i + channel];
+        }
     }
     const auto sampleTrack = [count, hop, origin](const float* track, double frame) {
         const double position = std::clamp((frame - origin) / hop, 0.0, static_cast<double>(count - 1));
@@ -250,6 +397,34 @@ std::vector<float> resynthesize(const float* audio, int frames, int channels, in
         }
     }
     return out;
+}
+
+std::vector<float> magnitudeSpectrum(const float* audio, int frames, int channels) {
+    if (frames < 8 || frames > 16384 || channels < 1 || channels > 2) {
+        throw std::invalid_argument("Invalid spectrum window");
+    }
+    size_t size = 1;
+    while (size < static_cast<size_t>(frames) * 2) size <<= 1;
+    std::vector<std::complex<float>> samples(size);
+    int channel = 0;
+    if (channels == 2) {
+        double balance = 0;
+        for (int i = 0; i < frames; ++i) {
+            const double left = audio[2 * i], right = audio[2 * i + 1];
+            balance += left * left - right * right;
+        }
+        channel = balance < 0 ? 1 : 0;
+    }
+    double weightSum = 0;
+    for (int i = 0; i < frames; ++i) {
+        const double weight = 0.5 - 0.5 * std::cos(2 * pi * i / (frames - 1));
+        weightSum += weight;
+        samples[i] = static_cast<float>(audio[i * channels + channel] * weight);
+    }
+    fft(samples, false);
+    std::vector<float> result(size / 2 + 1);
+    for (size_t i = 0; i < result.size(); ++i) result[i] = static_cast<float>(2 * std::abs(samples[i]) / weightSum);
+    return result;
 }
 
 std::vector<float> resample(const float* audio, int frames, int channels, int sourceRate,

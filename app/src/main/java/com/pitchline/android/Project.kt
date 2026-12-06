@@ -63,6 +63,39 @@ class ProjectStore(context: Context) {
     private fun metadata(id: String) = AtomicFile(File(directory(id), "project.pitchline"))
     private fun analysisFile(id: String, key: String) = AtomicFile(File(directory(id), "pitch-$key.bin"))
 
+    private fun comparisonFile(id: String) = AtomicFile(File(directory(id), "comparison.json"))
+    private fun inspectionKey(key: String, engine: PitchEngine) = "$key-inspection-v2-${engine.name.lowercase()}"
+    fun trackAudio(id: String, track: String): File {
+        require(UUID.fromString(track).toString() == track)
+        return File(directory(id), "track-$track.pcm")
+    }
+
+    fun loadComparison(id: String): ComparisonProject {
+        val metadata = comparisonFile(id)
+        if (!metadata.baseFile.exists() && !File("${metadata.baseFile}.bak").exists()) return ComparisonProject()
+        return json.decodeFromString<ComparisonProject>(metadata.readFully().decodeToString()).also {
+            require(it.version == 1) { "未対応の比較プロジェクト形式です" }
+        }
+    }
+
+    fun saveComparison(id: String, comparison: ComparisonProject) =
+        atomic(comparisonFile(id)) { it.write(json.encodeToString(comparison).toByteArray()) }
+
+    fun trackAnalysis(id: String, track: String) = readAnalysis(id, "track-$track")
+    fun writeTrackAnalysis(id: String, track: String, analysis: Analysis) = writeAnalysis(id, "track-$track", analysis)
+    fun deleteTrack(id: String, track: String) {
+        trackAudio(id, track).delete()
+        analysisFile(id, "track-$track").delete()
+    }
+
+    fun cachedInspection(project: Project, engine: PitchEngine): Analysis? {
+        val key = inspectionKey(project.analysisKey, engine)
+        return try { readAnalysis(project.id, key) } catch (_: java.io.IOException) { null }
+    }
+
+    fun writeInspection(project: Project, engine: PitchEngine, analysis: Analysis) =
+        writeAnalysis(project.id, inspectionKey(project.analysisKey, engine), analysis)
+
     @Synchronized
     fun save(project: Project) = atomic(metadata(project.id)) { it.write(json.encodeToString(project).toByteArray()) }
 
@@ -88,11 +121,26 @@ class ProjectStore(context: Context) {
         }
         out.writeInt(analysis.waveform.size)
         analysis.waveform.forEach(out::writeFloat)
+        val raw = analysis.rawF0
+        val rawConfidence = analysis.rawConfidence
+        val rms = analysis.rms
+        // Keep the complete legacy prefix readable by older APKs and leave the edit history format intact.
+        if (raw != null && rawConfidence != null && rms != null) {
+            out.writeInt(0x50495432)
+            out.writeUTF(analysis.engine.name)
+            for (i in raw.indices) {
+                out.writeFloat(raw[i])
+                out.writeFloat(rawConfidence[i])
+                out.writeFloat(rms[i])
+            }
+        }
         out.flush()
     }
 
-    fun readAnalysis(project: Project): Analysis = DataInputStream(
-        analysisFile(project.id, project.analysisKey).openRead().buffered()
+    fun readAnalysis(project: Project): Analysis = readAnalysis(project.id, project.analysisKey)
+
+    private fun readAnalysis(id: String, key: String): Analysis = DataInputStream(
+        analysisFile(id, key).openRead().buffered()
     ).use { input ->
         require(input.readInt() == 0x50495431) { "解析キャッシュを読み込めません" }
         val hop = input.readInt()
@@ -107,13 +155,26 @@ class ProjectStore(context: Context) {
         }
         val waveformSize = input.readInt()
         require(waveformSize in 1..12_000)
-        Analysis(hop, f0, confidence, FloatArray(waveformSize) { input.readFloat() }, bpm)
+        val waveform = FloatArray(waveformSize) { input.readFloat() }
+        val marker = try { input.readInt() } catch (_: java.io.EOFException) { 0 }
+        if (marker != 0x50495432) return@use Analysis(hop, f0, confidence, waveform, bpm)
+        val engine = PitchEngine.valueOf(input.readUTF())
+        val raw = FloatArray(count)
+        val rawConfidence = FloatArray(count)
+        val rms = FloatArray(count)
+        for (i in 0 until count) {
+            raw[i] = input.readFloat()
+            rawConfidence[i] = input.readFloat()
+            rms[i] = input.readFloat()
+        }
+        Analysis(hop, f0, confidence, waveform, bpm, engine, raw, rawConfidence, rms)
     }
 
     fun deleteStem(id: String, key: String) {
         vocal(id, key).delete()
         backing(id, key).delete()
         analysisFile(id, key).delete()
+        PitchEngine.entries.forEach { analysisFile(id, inspectionKey(key, it)).delete() }
     }
 
     fun deleteProject(id: String) = directory(id).deleteRecursively()

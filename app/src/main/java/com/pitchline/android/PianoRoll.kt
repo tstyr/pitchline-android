@@ -10,6 +10,10 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,6 +38,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.log10
 import kotlin.math.roundToInt
 
 val pitchNames = listOf("C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B")
@@ -43,9 +48,22 @@ enum class RollTool(val title: String) {
     SELECT("選択"), MULTI("複数"), RANGE("範囲"), DRAW("描画"),
 }
 
-private data class Viewport(val left: Float, val top: Float, val pixelsPerSecond: Float, val rowHeight: Float) {
+data class Viewport(val left: Float, val top: Float, val pixelsPerSecond: Float, val rowHeight: Float) {
     fun time(x: Float, keyboard: Float) = left + (x - keyboard) / pixelsPerSecond
     fun pitch(y: Float, timeline: Float) = top - (y - timeline) / rowHeight + 0.5f
+}
+
+@Composable
+fun rememberRollViewport(project: Project): MutableState<Viewport?> = rememberSaveable(
+    project.id, project.analysisKey,
+    stateSaver = listSaver(
+        save = { if (it == null) listOf(-1f) else listOf(it.left, it.top, it.pixelsPerSecond, it.rowHeight) },
+        restore = { if (it.size == 4) Viewport(it[0], it[1], it[2], it[3]) else null },
+    ),
+) { mutableStateOf(null) }
+
+enum class StudioGraph(val label: String, val axis: String) {
+    PITCH("ピッチ", "音高"), ERROR("セント偏差", "cent"), WAVE("波形", "振幅"), LEVEL("音量", "dBFS"),
 }
 
 @Composable
@@ -59,11 +77,22 @@ fun PianoRoll(
     loop: IntRange?,
     enabled: Boolean,
     compact: Boolean,
+    viewportState: MutableState<Viewport?>,
+    mode: StudioMode,
+    graph: StudioGraph,
+    showRaw: Boolean,
+    selectedTrack: String?,
+    keyAdjusted: Boolean,
+    focus: PracticeRegion?,
     modifier: Modifier = Modifier,
 ) {
     val project = editor.project
     val analysis = editor.analysis
     val notes = project.history.notes
+    val editable = mode == StudioMode.EDIT
+    val comparison = mode == StudioMode.COMPARISON
+    val primary = if (mode == StudioMode.ANALYSIS) editor.inspection ?: analysis else analysis
+    val chosen = editor.comparison.tracks.firstOrNull { it.id == selectedTrack }
     val duration = project.info.seconds.toFloat()
     val frameSeconds = analysis.hop.toFloat() / project.info.rate
     val center = remember(project.id, project.analysisKey) {
@@ -72,15 +101,18 @@ fun PianoRoll(
     }
     val current by rememberUpdatedState(editor)
     val timeRange by rememberUpdatedState(loop)
-    val base = remember(analysis) { FloatArray(analysis.f0.size) { if (analysis.f0[it] > 0) midi(analysis.f0[it]) else Float.NaN } }
-    val target by produceState<Target?>(null, analysis, notes, project.info.rate) {
-        value = if (notes.any { it.controls != Controls() || it.drawing.isNotEmpty() }) withContext(Dispatchers.Default) {
+    val target by produceState<Target?>(null, analysis, notes, project.info.rate, editable) {
+        value = if (editable && notes.any { it.controls != Controls() || it.drawing.isNotEmpty() }) withContext(Dispatchers.Default) {
             targetCurve(analysis, notes, project.info.rate)
         } else null
     }
     val keyboard = 49.dp
     val timeline = if (wave && !compact) 49.dp else if (wave) 40.dp else 28.dp
-    var viewport by remember(project.id, project.analysisKey, compact) { mutableStateOf<Viewport?>(null) }
+    var viewport by viewportState
+    LaunchedEffect(focus) {
+        if (focus != null) viewport = viewport?.copy(left = (focus.start.toFloat() - 0.25f).coerceAtLeast(0f))
+            ?: Viewport((focus.start.toFloat() - 0.25f).coerceAtLeast(0f), center + 3, 100f, 25f)
+    }
     var draggingRange by remember(project.id) { mutableStateOf<IntRange?>(null) }
     val paints = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("monospace", Typeface.NORMAL) }
@@ -92,7 +124,7 @@ fun PianoRoll(
 
     Canvas(modifier
         .semantics { contentDescription = "ピアノロール、${notes.size} 音" }
-        .pointerInput(project.id, project.analysisKey, tool, snap, wave, compact, enabled) {
+        .pointerInput(project.id, project.analysisKey, tool, snap, wave, compact, enabled, editable, graph) {
             if (!enabled) return@pointerInput
             val key = keyboard.toPx()
             val ruler = timeline.toPx()
@@ -104,7 +136,7 @@ fun PianoRoll(
                 top = view.top.coerceIn(37f, 110f),
             )
             fun hit(point: Offset, v: Viewport): Note? {
-                if (point.x < key || point.y < ruler) return null
+                if (!editable || point.x < key || point.y < ruler) return null
                 val t = v.time(point.x, key) / frameSeconds
                 val pitch = v.pitch(point.y, ruler)
                 return current.project.history.notes.firstOrNull {
@@ -119,7 +151,7 @@ fun PianoRoll(
                 val original = viewport ?: fallback()
                 val pressed = hit(start.position, original)
                 val firstFrame = (original.time(start.position.x, key) / frameSeconds).roundToInt().coerceIn(0, analysis.f0.lastIndex)
-                val drawNote = if (tool == RollTool.DRAW && start.position.x >= key && start.position.y >= ruler)
+                val drawNote = if (editable && tool == RollTool.DRAW && start.position.x >= key && start.position.y >= ruler)
                     current.project.history.notes.firstOrNull { firstFrame in it.start until it.end } else null
                 val samples = linkedMapOf<Int, CurvePoint>()
                 fun point(where: Offset, note: Note): CurvePoint {
@@ -214,7 +246,7 @@ fun PianoRoll(
                             model.seek((note.start.toLong() * analysis.hop))
                             lastTap = 0
                         } else {
-                            if (start.position.y >= ruler) {
+                            if (editable && start.position.y >= ruler) {
                                 if (drawNote != null) {
                                     model.select(drawNote.id, false)
                                     model.beginGesture()
@@ -249,7 +281,7 @@ fun PianoRoll(
         val lowest = floor(v.pitch(size.height, ruler) - 1).toInt()
         val highest = ceil(v.top + 1).toInt()
         drawRect(Color(0xFF14171B))
-        clipRect(top = ruler) {
+        if (graph == StudioGraph.PITCH) clipRect(top = ruler) {
             for (pitch in lowest..highest) {
                 val black = Math.floorMod(pitch, 12) in listOf(1, 3, 6, 8, 10)
                 val top = y(pitch + 0.5f)
@@ -268,7 +300,7 @@ fun PianoRoll(
         clipRect(left = key) {
             drawRect(Color(0xFF202329), Offset(key, 0f), Size(width, ruler))
             if (wave) {
-                val waveform = analysis.waveform
+                val waveform = primary.waveform
                 val first = (v.left / duration * waveform.size).toInt().coerceIn(0, waveform.lastIndex)
                 val last = ceil(right / duration * waveform.size).toInt().coerceIn(first, waveform.lastIndex)
                 val skip = ((last - first) / width).toInt().coerceAtLeast(1)
@@ -294,50 +326,130 @@ fun PianoRoll(
             }
             clipRect(top = ruler) {
                 val firstFrame = (v.left / frameSeconds).toInt().coerceAtLeast(0)
-                val endFrame = ceil(right / frameSeconds).toInt().coerceAtMost(base.lastIndex)
-                val visibleStart = notes.lowerBound(firstFrame)
-                for (index in visibleStart until notes.size) {
-                    val note = notes[index]
-                    if (note.start > endFrame + 1) break
-                    val xx = x(note.start * frameSeconds)
-                    val yy = y(note.displayMidi) - v.rowHeight * 0.32f
-                    val ww = (x(note.end * frameSeconds) - xx - 1).coerceAtLeast(2f)
-                    val hh = v.rowHeight * 0.64f
-                    val selected = note.id in editor.selected
-                    drawRoundRect(if (selected) Color(0xFFE6A16D) else Color(0xFFAA704A),
-                        Offset(xx, yy), Size(ww, hh), CornerRadius(4.dp.toPx()))
-                    if (selected) drawLine(Color(0xFFFFD5A3), Offset(xx + 2f, yy + 1f), Offset(xx + ww - 2f, yy + 1f), 1f)
-                    if (ww > 37.dp.toPx() && hh > 13.dp.toPx()) {
-                        label(noteName(note.displayMidi.roundToInt()), xx + 5.dp.toPx(), yy + hh * 0.75f,
-                            0xFF29170E.toInt(), 9.dp.toPx())
+                val endFrame = ceil(right / frameSeconds).toInt().coerceAtMost(analysis.f0.lastIndex)
+                if (editable) {
+                    val visibleStart = notes.lowerBound(firstFrame)
+                    var lastX = Float.NEGATIVE_INFINITY
+                    for (index in visibleStart until notes.size) {
+                        val note = notes[index]
+                        if (note.start > endFrame + 1) break
+                        val xx = x(note.start * frameSeconds)
+                        if (xx - lastX < 1 && note.id !in editor.selected) continue
+                        lastX = xx
+                        val yy = y(note.displayMidi) - v.rowHeight * 0.32f
+                        val ww = (x(note.end * frameSeconds) - xx - 1).coerceAtLeast(2f)
+                        val hh = v.rowHeight * 0.64f
+                        val selected = note.id in editor.selected
+                        drawRoundRect(if (selected) Color(0xFFE6A16D) else Color(0xFFAA704A),
+                            Offset(xx, yy), Size(ww, hh), CornerRadius(4.dp.toPx()))
+                        if (selected) drawLine(Color(0xFFFFD5A3), Offset(xx + 2f, yy + 1f), Offset(xx + ww - 2f, yy + 1f), 1f)
+                        if (ww > 37.dp.toPx() && hh > 13.dp.toPx()) {
+                            label(noteName(note.displayMidi.roundToInt()), xx + 5.dp.toPx(), yy + hh * 0.75f,
+                                0xFF29170E.toInt(), 9.dp.toPx())
+                        }
                     }
                 }
-                fun curve(values: FloatArray, tint: Color, onlyEdited: Boolean) {
+                val low = maxOf(0, firstFrame - 1)
+                val high = minOf(analysis.f0.lastIndex, endFrame + 1)
+                val skip = ((high - low) / width).toInt().coerceAtLeast(1)
+                fun series(tint: Color, valueAt: (Int, Double) -> Float, ordinate: (Float) -> Float) {
                     val path = Path()
                     var active = false
-                    for (i in maxOf(0, firstFrame - 1)..minOf(values.lastIndex, endFrame + 1)) {
-                        val pitch = values[i]
-                        if (!pitch.isFinite() || (onlyEdited && abs(pitch - base[i]) < 0.002f &&
-                                    (target?.formant?.get(i) ?: 0f) == 0f &&
-                                    (i == 0 || abs(values[i - 1] - base[i - 1]) < 0.002f))) {
+                    for (index in low..high step skip) {
+                        val time = index * frameSeconds
+                        val value = valueAt(index, time.toDouble())
+                        if (!value.isFinite()) {
                             active = false
                             continue
                         }
-                        val xx = x(i * frameSeconds)
-                        val yy = y(pitch)
-                        if (active) path.lineTo(xx, yy) else path.moveTo(xx, yy)
+                        val xx = x(time)
+                        val yy = ordinate(value)
+                        if (active) path.lineTo(xx, yy) else {
+                            path.moveTo(xx, yy)
+                            path.lineTo(xx + 1f, yy)
+                        }
                         active = true
                     }
                     drawPath(path, tint, style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()))
                 }
-                curve(base, Color(0xFFE4E7EB), false)
-                target?.takeIf { it.changed }?.let { curve(it.midi, Color(0xFF68E4CE), true) }
+                fun pitch(hz: Float) = if (hz > 0) midi(hz) else Float.NaN
+                val baseColor = if (comparison) referenceColor else Color(0xFFE4E7EB)
+                val showBase = !comparison || editor.comparison.baseVisible
+                when (graph) {
+                    StudioGraph.PITCH -> {
+                        if (showBase) series(baseColor, { _, t -> pitch(primary.pitchAt(t, project.info.rate)) }, ::y)
+                        if (showRaw && mode == StudioMode.ANALYSIS) primary.rawF0?.let { values ->
+                            series(Color(0xFFD7AE78), { i, _ -> pitch(values.getOrElse(i) { 0f }) }, ::y)
+                        }
+                        if (comparison) {
+                            for (track in editor.comparison.tracks.filter(VocalTrack::visible)) {
+                                val trackAnalysis = editor.trackAnalyses[track.id] ?: continue
+                                val sync = track.sync(project.analysisKey)
+                                val keyShift = if (keyAdjusted) (sync.confirmedKeyCents ?: 0) / 100f else 0f
+                                series(Color(track.color), { _, t ->
+                                    pitch(trackAnalysis.pitchAt(sync.pitchTime(t), track.info.rate)) - keyShift
+                                }, ::y)
+                            }
+                        }
+                        if (editable) target?.takeIf { it.changed }?.let { edited ->
+                            series(Color(0xFF68E4CE), { i, _ ->
+                                val value = edited.midi[i]
+                                val source = pitch(analysis.f0[i])
+                                if (abs(value - source) >= 0.002f || edited.formant[i] != 0f) value else Float.NaN
+                            }, ::y)
+                        }
+                    }
+                    StudioGraph.ERROR -> {
+                        val middle = (size.height + ruler) / 2
+                        val height = (size.height - ruler) * 0.46f
+                        fun ordinate(cents: Float) = middle - height * cents.coerceIn(-200f, 200f) / 200
+                        for (cents in listOf(-200, -100, 0, 100, 200)) {
+                            val yy = ordinate(cents.toFloat())
+                            drawLine(Color(0xFF353940), Offset(key, yy), Offset(size.width, yy), 1f)
+                            label(cents.toString(), key + 3.dp.toPx(), yy - 2.dp.toPx(), 0xFFB4BAC4.toInt(), 9.dp.toPx())
+                        }
+                        val take = chosen?.let { editor.trackAnalyses[it.id] }
+                        if (chosen != null && chosen.visible && take != null) {
+                            val sync = chosen.sync(project.analysisKey)
+                            series(Color(chosen.color), { _, t ->
+                                100 * (pitch(take.pitchAt(sync.pitchTime(t), chosen.info.rate)) -
+                                    pitch(primary.pitchAt(t, project.info.rate))) - if (keyAdjusted) sync.confirmedKeyCents ?: 0 else 0
+                            }, ::ordinate)
+                        }
+                    }
+                    StudioGraph.WAVE, StudioGraph.LEVEL -> {
+                        val height = (size.height - ruler) * 0.9f
+                        val bottom = size.height - (size.height - ruler) * 0.05f
+                        fun amplitude(a: Analysis, info: AudioInfo, t: Double): Float {
+                            if (t < 0 || t >= info.seconds) return Float.NaN
+                            return if (graph == StudioGraph.WAVE) a.waveform[(t / info.seconds * a.waveform.size).toInt()]
+                                else a.rms?.getOrNull((t * info.rate / a.hop).roundToInt()) ?: Float.NaN
+                        }
+                        fun ordinate(value: Float): Float {
+                            val scaled = if (graph == StudioGraph.WAVE) value.coerceIn(0f, 1f)
+                                else (1f + log10(value.coerceAtLeast(0.0001f)) / 4f).coerceIn(0f, 1f)
+                            return bottom - scaled * height
+                        }
+                        if (showBase) series(baseColor, { _, t -> amplitude(primary, project.info, t) }, ::ordinate)
+                        if (comparison) for (track in editor.comparison.tracks.filter(VocalTrack::visible)) {
+                            val data = editor.trackAnalyses[track.id] ?: continue
+                            val sync = track.sync(project.analysisKey)
+                            series(Color(track.color), { _, t -> amplitude(data, track.info, sync.audioTime(t)) }, ::ordinate)
+                        }
+                        val marks = if (graph == StudioGraph.WAVE) listOf("0", "0.5", "1") else listOf("−80", "−40", "0")
+                        marks.forEachIndexed { index, mark ->
+                            val yy = bottom - height * index / 2f
+                            drawLine(Color(0xFF353940), Offset(key, yy), Offset(size.width, yy), 1f)
+                            label(mark, key + 3.dp.toPx(), yy - 2.dp.toPx(), 0xFFB4BAC4.toInt(), 9.dp.toPx())
+                        }
+                    }
+                }
             }
             val head = x(playhead.value.toFloat() / project.info.rate)
             drawLine(Color(0xFFFFD9A5), Offset(head, 0f), Offset(head, size.height), 1.dp.toPx())
         }
         drawRect(Color(0xFF252830), size = Size(key, ruler))
-        label("音高", 9.dp.toPx(), (ruler / 2 + 4.dp.toPx()), 0xFFB4BAC4.toInt(), 10.dp.toPx())
+        label(graph.axis, 9.dp.toPx(), (ruler / 2 + 4.dp.toPx()), 0xFFB4BAC4.toInt(), 10.dp.toPx())
         drawLine(Color(0xFF454952), Offset(key, 0f), Offset(key, size.height), 1.dp.toPx())
         drawLine(Color(0xFF454952), Offset(0f, ruler), Offset(size.width, ruler), 1.dp.toPx())
     }

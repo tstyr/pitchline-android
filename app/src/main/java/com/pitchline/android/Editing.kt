@@ -75,12 +75,20 @@ enum class ScaleMode(val label: String, val intervals: Set<Int>) {
     MINOR("ナチュラルマイナー", setOf(0, 2, 3, 5, 7, 8, 10)),
 }
 
+enum class PitchEngine(val label: String) {
+    LEGACY("従来 YIN"), FAST("高速 YIN"), PRECISE("高精度 YIN・Viterbi"),
+}
+
 data class Analysis(
     val hop: Int,
     val f0: FloatArray,
     val confidence: FloatArray,
     val waveform: FloatArray,
     val bpm: Float,
+    val engine: PitchEngine = PitchEngine.LEGACY,
+    val rawF0: FloatArray? = null,
+    val rawConfidence: FloatArray? = null,
+    val rms: FloatArray? = null,
 )
 
 data class Target(val cents: FloatArray, val formant: FloatArray, val midi: FloatArray, val changed: Boolean)

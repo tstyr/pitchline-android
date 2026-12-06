@@ -151,6 +151,43 @@ class EditorUiTest {
         reference.delete()
     }
 
+    @Test fun retainsComparisonTracksAndTheEditHistoryAcrossModesAndReopen() {
+        val testContext = InstrumentationRegistry.getInstrumentation().context
+        val reference = File(compose.activity.cacheDir, "comparison-reference.wav")
+        testContext.assets.open("reference.wav").use { input ->
+            reference.outputStream().use { input.copyTo(it) }
+        }
+        lateinit var model: MainModel
+        compose.runOnUiThread {
+            model = ViewModelProvider(compose.activity)[MainModel::class.java]
+            model.import(Uri.fromFile(reference))
+        }
+        compose.waitUntil(60_000) { model.state.value.editor != null && model.state.value.work == null }
+        val original = requireNotNull(model.state.value.editor)
+        compose.onNodeWithContentDescription("解析モード").performClick()
+        compose.onNodeWithTag("piano-roll").assertIsDisplayed()
+        compose.onNodeWithContentDescription("比較モード").performClick()
+        compose.runOnUiThread { model.addTrack(Uri.fromFile(reference), TrackRole.TAKE) }
+        compose.waitUntil(60_000) { model.state.value.editor?.comparison?.tracks?.size == 1 && model.state.value.work == null }
+        val added = requireNotNull(model.state.value.editor).comparison.tracks.single()
+        assertTrue(added.sync(original.project.analysisKey).keyCents == 0)
+        compose.runOnUiThread {
+            model.updateTrack(added.id) { it.copy(gain = 0.4f, muted = true) }
+            model.open(original.project.id)
+        }
+        compose.waitUntil(60_000) { model.state.value.work == null }
+        val restored = requireNotNull(model.state.value.editor)
+        assertEquals(original.project.history, restored.project.history)
+        assertTrue(original.analysis.f0.contentEquals(restored.analysis.f0))
+        assertTrue(original.analysis.rawF0!!.contentEquals(restored.analysis.rawF0!!))
+        assertEquals(added.id, restored.comparison.tracks.single().id)
+        assertEquals(0.4f, restored.comparison.tracks.single().gain)
+        assertTrue(restored.comparison.tracks.single().muted)
+        compose.onNodeWithTag("nav-training").performClick()
+        compose.onNodeWithTag("ear-play").assertIsDisplayed()
+        reference.delete()
+    }
+
     @Test fun separatesBeforeAnalysisThroughTheForegroundServiceAndCanOpenTheOriginalLater() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         android.os.ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(

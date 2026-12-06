@@ -1,6 +1,8 @@
 #include "dsp.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -136,6 +138,119 @@ void tracking() {
             "rapid jump across separated pitches");
 }
 
+void multiCandidateTracking() {
+    struct Totals {
+        int voiced = 0, unvoiced = 0, pitch = 0, chroma = 0, octave = 0, decision = 0;
+        double elapsed = 0;
+        void add(float found, double expected) {
+            if (expected <= 0) {
+                ++unvoiced;
+                decision += found == 0;
+                return;
+            }
+            ++voiced;
+            if (found <= 0) return;
+            ++decision;
+            const double error = cents(found, expected);
+            const auto octaveSteps = std::lround(error / 1200);
+            const bool correctChroma = std::abs(error - octaveSteps * 1200) <= 50;
+            pitch += std::abs(error) <= 50;
+            chroma += correctChroma;
+            octave += correctChroma && octaveSteps != 0;
+        }
+    };
+    std::array<Totals, 3> totals{};
+    const int duration = rate * 2;
+    const auto vibrato = [](double t) { return 327 * std::exp2((77 * std::sin(2 * pi * 5.4 * t) + 83) / 1200); };
+    const auto leap = [](double t) { return t < 0.9 ? 146.83 : 440.0; };
+    std::mt19937 generator(901);
+    std::uniform_real_distribution<float> noise(-0.14f, 0.14f);
+    for (int scenario = 0; scenario < 13; ++scenario) {
+        auto expected = [&](double t) {
+            switch (scenario) {
+                case 0: return 87.3;
+                case 1: return 1318.5;
+                case 2: return 228.8;
+                case 3: return 170.0;
+                case 4: return 294.0;
+                case 5: return vibrato(t);
+                case 6: return leap(t);
+                case 7: return 180 + 100 * t;
+                case 8: return 0.0;
+                case 9: return 0.0;
+                case 10: return 169.0;
+                case 11: return t > 0.62 && t < 1.42 ? 262.0 : 0.0;
+                default: return 220.0;
+            }
+        };
+        const bool stereo = scenario == 4;
+        auto pcm = signal(duration, rate, expected, scenario == 2 || scenario == 6 ? 1 : 0);
+        if (scenario == 3) for (auto& s : pcm) s *= 0.002f;
+        if (scenario == 9) for (auto& s : pcm) s = noise(generator);
+        if (scenario == 10) {
+            const auto clean = pcm;
+            for (int i = 0; i < duration; ++i) {
+                pcm[i] += 0.08f * noise(generator);
+                if (i > 1981) pcm[i] += 0.4f * clean[i - 1981];
+                if (i > 3809) pcm[i] += 0.24f * clean[i - 3809];
+            }
+        }
+        if (scenario == 11) {
+            for (int i = 0; i < duration; ++i) if (expected(i / double(rate)) == 0) pcm[i] = 0;
+        }
+        if (scenario == 12) {
+            for (int i = 0; i < duration; ++i) {
+                const auto phase = i * 2 * pi * 220 / rate;
+                const bool unstableOctave = (i % (rate / 4)) < rate / 20;
+                pcm[i] = float((unstableOctave ? 0.055 : 0.17) * std::sin(phase) + 0.64 * std::sin(2 * phase));
+            }
+        }
+        if (stereo) {
+            const auto mono = pcm;
+            pcm.resize(2 * mono.size());
+            for (int i = 0; i < duration; ++i) {
+                pcm[2 * i] = mono[i];
+                pcm[2 * i + 1] = -0.997f * mono[i];
+            }
+        }
+        const int channels = stereo ? 2 : 1;
+        constexpr int frames = duration / hop;
+        for (int mode = 0; mode < 3; ++mode) {
+            const auto start = std::chrono::steady_clock::now();
+            std::vector<pitchline::Pitch> legacy;
+            std::vector<pitchline::PitchEstimate> improved;
+            if (mode == 0) legacy = pitchline::detect(pcm.data(), duration, channels, rate, hop, 0, frames);
+            else improved = pitchline::trackPitch(pcm.data(), duration, channels, rate, hop, 0, frames, mode == 2);
+            totals[mode].elapsed += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            for (int i = 5; i < frames - 5; ++i) {
+                const double time = i * hop / double(rate);
+                if (scenario == 6 && std::abs(time - 0.9) < 0.05) continue;
+                if (scenario == 11 && std::min(std::abs(time - 0.62), std::abs(time - 1.42)) < 0.05) continue;
+                const auto hz = mode == 0 ? legacy[i].hz : improved[i].selected.hz;
+                totals[mode].add(hz, expected(time));
+                if (mode > 0 && scenario == 5) require(hz > 0 && std::abs(cents(hz, vibrato(time))) < 30,
+                    "vibrato and off-key center retained by new detector");
+                if (mode > 0 && (scenario == 3 || scenario == 4)) {
+                    require(hz > 0 && std::abs(cents(hz, expected(time))) < 30, "quiet and anti-phase voiced detection");
+                }
+                if (mode > 0 && (scenario == 8 || scenario == 9)) require(hz == 0, "silence and noise rejection");
+                if (mode == 1) require(hz == improved[i].raw.hz, "fast mode returns the independent estimate");
+            }
+        }
+    }
+    for (size_t i = 0; i < totals.size(); ++i) {
+        const auto& m = totals[i];
+        std::cout << std::array<const char*, 3>{"Legacy", "Fast", "Viterbi"}[i]
+                  << " RPA " << m.pitch << '/' << m.voiced << "; RCA " << m.chroma << '/' << m.voiced
+                  << "; octave " << m.octave << '/' << m.voiced
+                  << "; voicing " << m.decision << '/' << m.voiced + m.unvoiced
+                  << "; " << m.elapsed << " ms on 26 s audio\n";
+    }
+    require(totals[2].pitch > totals[0].pitch, "Viterbi pitch accuracy vs legacy baseline");
+    require(totals[2].octave <= totals[1].octave && totals[2].pitch >= totals[1].pitch,
+            "temporal candidate ranking reduces octave errors");
+}
+
 void editing() {
     const auto clean = signal(count * hop, rate, [](double) { return 215.0; });
     const auto detected = analyze(clean, rate, hop, count);
@@ -241,6 +356,24 @@ void formants() {
     require(tone > center * 1.12, "formant control moves spectral envelope");
 }
 
+void spectrum() {
+    const int frames = static_cast<int>(rate * 0.06);
+    const auto mono = signal(frames, rate, [](double) { return 220.0; });
+    std::vector<float> stereo(mono.size() * 2);
+    for (size_t i = 0; i < mono.size(); ++i) {
+        stereo[2 * i] = mono[i];
+        stereo[2 * i + 1] = -mono[i];
+    }
+    const auto bins = pitchline::magnitudeSpectrum(stereo.data(), frames, 2);
+    const double scale = static_cast<double>(rate) / (2 * (bins.size() - 1));
+    const auto peak = [&](double frequency) {
+        const auto bin = std::lround(frequency / scale);
+        return *std::max_element(bins.begin() + bin - 1, bins.begin() + bin + 2);
+    };
+    require(std::abs(peak(220) - 0.38f) < 0.025f && std::abs(peak(440) - 0.21f) < 0.025f,
+            "harmonic magnitudes recovered from out-of-phase stereo");
+}
+
 void signalChain() {
     std::vector<float> stereo(29013 * 2);
     for (size_t i = 0; i < stereo.size() / 2; ++i) {
@@ -265,8 +398,10 @@ void signalChain() {
 
 int main() {
     tracking();
+    multiCandidateTracking();
     editing();
     formants();
     signalChain();
+    spectrum();
     std::cout << "DSP checks passed\n";
 }
