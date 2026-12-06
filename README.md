@@ -4,7 +4,7 @@ Android 上で歌唱の音程解析、ボーカル比較、音感トレーニン
 
 ## APK の直接ダウンロード
 
-[歌唱分析・トレーニング版のプレリリース](https://github.com/tstyr/pitchline-android/releases/tag/v0.5.0-vocal.1)
+[歌唱分析・トレーニング版のプレリリース](https://github.com/tstyr/pitchline-android/releases/tag/v0.5.0-vocal.2)
 
 [Pitchline v0.4.0-debug.1 ARM64 APK（10.29 MB）をダウンロード](https://github.com/tstyr/pitchline-android/releases/download/v0.4.0-debug.1/Pitchline-v0.4.0-debug.1-arm64-debug.apk) · [SHA-256](https://github.com/tstyr/pitchline-android/releases/download/v0.4.0-debug.1/Pitchline-v0.4.0-debug.1-arm64-debug.apk.sha256) · [Release](https://github.com/tstyr/pitchline-android/releases/tag/v0.4.0-debug.1)
 

@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -91,7 +92,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -221,7 +221,7 @@ private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel 
             onSurfaceVariant = Color(0xFF25252B))
         else -> lightPalette
     }
-    val activity = LocalContext.current as? ComponentActivity
+    val activity = LocalActivity.current
     SideEffect {
         activity?.let {
             val bars = androidx.core.view.WindowCompat.getInsetsController(it.window, it.window.decorView)
