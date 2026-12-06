@@ -462,7 +462,7 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addTrack(uri: Uri, role: TrackRole) {
+    fun addTrack(uri: Uri, role: TrackRole, title: String? = null) {
         val editor = state.value.editor ?: return
         if (locked()) return
         if (editor.comparison.tracks.size >= 12) {
@@ -477,7 +477,7 @@ class MainModel(application: Application) : AndroidViewModel(application) {
             var complete = false
             try {
                 val file = store.trackAudio(project.id, trackId)
-                val name = app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                val name = title ?: app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                     ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "音声"
                 val info = AudioImport.decode(app, uri, file) { progress("トラックを読み込み中", it) }
                 val count = editor.trackAnalyses.values.sumOf { it.f0.size.toLong() }

@@ -75,6 +75,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -90,6 +91,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -126,6 +128,8 @@ private val lightPalette = lightColorScheme(
     onSurface = Color(0xFF24242A), onSurfaceVariant = Color(0xFF505463), outline = Color(0xFFBFC2CA),
 )
 
+private enum class LibraryTab(val title: String) { PROJECTS("プロジェクト"), RECORDINGS("録音"), KARAOKE("カラオケ採点") }
+
 private enum class Destination(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector) {
     HOME("ホーム", Icons.Default.Home), STUDIO("スタジオ", Icons.Default.Build),
     TRAINING("トレーニング", Icons.Default.Star), LIBRARY("ライブラリ", Icons.AutoMirrored.Filled.List),
@@ -141,7 +145,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun Pitchline(model: MainModel = viewModel()) {
+private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel = viewModel()) {
     val session by model.state.collectAsStateWithLifecycle()
     var dialog by rememberSaveable { mutableStateOf("") }
     var cutterOpen by rememberSaveable { mutableStateOf(false) }
@@ -149,6 +153,14 @@ private fun Pitchline(model: MainModel = viewModel()) {
     var fullscreen by rememberSaveable { mutableStateOf(false) }
     var trackRole by rememberSaveable { mutableStateOf(TrackRole.TAKE) }
     var practice by remember { mutableStateOf<PracticeSeed?>(null) }
+    var voicePractice by rememberSaveable { mutableStateOf(false) }
+    var libraryTab by rememberSaveable { mutableStateOf(LibraryTab.PROJECTS) }
+    val vocalState by vocal.state.collectAsStateWithLifecycle()
+    val compareRecording: ((PracticeRecording) -> Unit)? = if (session.editor == null) null else { recording ->
+        model.setStudioMode(StudioMode.COMPARISON)
+        destination = Destination.STUDIO
+        model.addTrack(vocal.recordingUri(recording.id), TrackRole.TAKE, recording.label)
+    }
     val trackPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) model.addTrack(uri, trackRole)
     }
@@ -175,7 +187,11 @@ private fun Pitchline(model: MainModel = viewModel()) {
     val open: () -> Unit = { picker.launch(audioTypes) }
     val locked = session.work != null || session.separation != null
     val editorId = session.editor?.project?.id
-    LaunchedEffect(editorId) { if (editorId != null) destination = Destination.STUDIO }
+    var lastOpened by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(editorId) {
+        if (editorId != null && editorId != lastOpened) destination = Destination.STUDIO
+        lastOpened = editorId
+    }
     val leaveEditor = {
         model.home()
         destination = Destination.HOME
@@ -205,6 +221,14 @@ private fun Pitchline(model: MainModel = viewModel()) {
             onSurfaceVariant = Color(0xFF25252B))
         else -> lightPalette
     }
+    val activity = LocalContext.current as? ComponentActivity
+    SideEffect {
+        activity?.let {
+            val bars = androidx.core.view.WindowCompat.getInsetsController(it.window, it.window.decorView)
+            bars.isAppearanceLightStatusBars = !dark
+            bars.isAppearanceLightNavigationBars = !dark
+        }
+    }
     MaterialTheme(colorScheme = scheme) {
         Surface(Modifier.fillMaxSize(), color = scheme.background) {
             Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
@@ -215,31 +239,52 @@ private fun Pitchline(model: MainModel = viewModel()) {
                     } else {
                         Column(Modifier.weight(1f)) {
                             when (destination) {
-                                Destination.HOME, Destination.LIBRARY -> Home(
-                                    session, !locked, { model.setStudioMode(StudioMode.EDIT); open() },
-                                    { id ->
-                                        model.setStudioMode(StudioMode.EDIT)
-                                        if (editor?.project?.id == id) destination = Destination.STUDIO else model.open(id)
-                                    },
-                                    onSettings = { dialog = "settings" }, onCutter = { model.pause(); cutterOpen = true },
-                                    onAnalyze = { model.setStudioMode(StudioMode.ANALYSIS); open() },
-                                    onCompare = { model.setStudioMode(StudioMode.COMPARISON); open() },
-                                    onTrain = { model.pause(); destination = Destination.TRAINING },
-                                    library = destination == Destination.LIBRARY,
-                                )
+                                Destination.HOME, Destination.LIBRARY -> {
+                                    val library = destination == Destination.LIBRARY
+                                    if (library) Row(Modifier.padding(horizontal = 8.dp)) {
+                                        LibraryTab.entries.forEach { tab ->
+                                            SmallAction(tab.title, !locked, libraryTab == tab) { libraryTab = tab }
+                                        }
+                                    }
+                                    if (library && libraryTab == LibraryTab.RECORDINGS) {
+                                        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
+                                            RecordingRows(vocalState.recent, vocal, compareRecording, !locked && !vocalState.recording)
+                                        }
+                                    } else if (library && libraryTab == LibraryTab.KARAOKE) {
+                                        KaraokeLibrary()
+                                    } else Home(
+                                        session, !locked, { model.setStudioMode(StudioMode.EDIT); open() },
+                                        { id ->
+                                            model.setStudioMode(StudioMode.EDIT)
+                                            if (editor?.project?.id == id) destination = Destination.STUDIO else model.open(id)
+                                        },
+                                        onSettings = { dialog = "settings" }, onCutter = { model.pause(); cutterOpen = true },
+                                        onAnalyze = { model.setStudioMode(StudioMode.ANALYSIS); open() },
+                                        onCompare = { model.setStudioMode(StudioMode.COMPARISON); open() },
+                                        onTrain = { model.pause(); voicePractice = false; destination = Destination.TRAINING },
+                                        library = library, latestPractice = vocalState.recent.firstOrNull(),
+                                    )
+                                }
                                 Destination.STUDIO -> if (editor != null) {
                                     Editor(session, editor, model, !locked, { dialog = it }, leaveEditor, fullscreen,
                                         { fullscreen = !fullscreen },
                                         { role -> trackRole = role; trackPicker.launch(audioTypes) },
-                                        { seed -> model.pause(); practice = seed; destination = Destination.TRAINING })
+                                        { seed -> model.pause(); practice = seed; voicePractice = false; destination = Destination.TRAINING })
                                 } else {
                                     Home(session, !locked, { model.setStudioMode(StudioMode.EDIT); open() }, model::open,
                                         { dialog = "settings" }, { cutterOpen = true },
                                         { model.setStudioMode(StudioMode.ANALYSIS); open() },
                                         { model.setStudioMode(StudioMode.COMPARISON); open() },
-                                        { destination = Destination.TRAINING }, library = false)
+                                        { voicePractice = false; destination = Destination.TRAINING }, library = false)
                                 }
-                                Destination.TRAINING -> EarTrainingScreen(practice) { practice = null }
+                                Destination.TRAINING -> {
+                                    Row(Modifier.padding(horizontal = 8.dp)) {
+                                        SmallAction("音感", !vocalState.recording, !voicePractice) { voicePractice = false }
+                                        SmallAction("発声", true, voicePractice) { voicePractice = true }
+                                    }
+                                    if (voicePractice) VocalPracticeScreen(vocal, compareRecording)
+                                    else EarTrainingScreen(practice) { practice = null }
+                                }
                             }
                         }
                         if (!fullscreen) NavigationBar(containerColor = scheme.surface) {
@@ -336,6 +381,7 @@ private fun Pitchline(model: MainModel = viewModel()) {
 private fun Home(
     session: Session, enabled: Boolean, onOpen: () -> Unit, onProject: (String) -> Unit, onSettings: () -> Unit, onCutter: () -> Unit,
     onAnalyze: () -> Unit, onCompare: () -> Unit, onTrain: () -> Unit, library: Boolean,
+    latestPractice: PracticeRecording? = null,
 ) {
     Row(Modifier.fillMaxWidth().height(57.dp).padding(horizontal = 17.dp), verticalAlignment = Alignment.CenterVertically) {
         if (library) Label("ライブラリ", fontSize = 20.sp, fontWeight = FontWeight.SemiBold) else Brand()
@@ -363,6 +409,11 @@ private fun Home(
                         TextButton(onAnalyze, enabled = enabled) { Label("歌唱分析") }
                         TextButton(onCompare, enabled = enabled) { Label("ボーカル比較") }
                         TextButton(onTrain, enabled = enabled) { Label("音感トレーニング") }
+                    }
+                    latestPractice?.let {
+                        Label("最近の練習", fontSize = 13.sp, color = dim)
+                        Label("${it.label}  ·  有声 ${timeLabel(it.voicedSeconds, true)}",
+                            modifier = Modifier.padding(vertical = 5.dp), fontSize = 12.sp)
                     }
                     Spacer(Modifier.height(12.dp))
                 }

@@ -90,15 +90,17 @@ fun earQuestion(
             if (exercise == EarExercise.HIGH_LOW) "2音目は1音目より高いですか？" else "基準音に対して2音目は？",
             listOf(EarTone(root)), listOf(EarTone(root + direction * size)),
             if (exercise == EarExercise.TUNING) listOf("フラット", "シャープ") else listOf("低い", "高い"), pattern)
-        EarExercise.STEP -> pair("2音の間隔は？", listOf(EarTone(root)), listOf(EarTone(root + direction * (pattern + 1))),
+        EarExercise.STEP -> pair("2音の間隔は？", listOf(EarTone(root)),
+            listOf(EarTone(root + (if (random.nextBoolean()) 1 else -1) * (pattern + 1))),
             listOf("半音", "全音"), pattern)
         EarExercise.INTERVAL -> {
             val inferred = seed.getOrNull(1)?.let { abs(it.note - root).roundToInt() }?.takeIf { it in 3..11 }
             val large = inferred ?: listOf(3, 4, 5, 7, 9, 12)[random.nextInt(6)]
-            val small = (large - maxOf(1, cents / 100)).coerceAtLeast(1)
-            val amounts = listOf(small, large)
-            pair("2音の間隔は？", listOf(EarTone(root)), listOf(EarTone(root + direction * amounts[pattern])),
-                amounts.map { "${it}半音" }, pattern)
+            val small = (large - size).coerceAtLeast(0.5f)
+            val amounts = listOf(small, large.toFloat())
+            val sign = if (random.nextBoolean()) 1 else -1
+            pair("2音の間隔は？", listOf(EarTone(root)), listOf(EarTone(root + sign * amounts[pattern])),
+                amounts.map { "${it.toString().removeSuffix(".0")}半音" }, pattern)
         }
         EarExercise.MEMORY -> {
             val wrong = alter(melody) { it.copy(note = it.note + direction * size) }
@@ -112,12 +114,12 @@ fun earQuestion(
             pair("2回目の旋律で変わった音は？", eligible, wrong, eligible.indices.map { "${it + 1}音目" }, wrongIndex)
         }
         EarExercise.RHYTHM -> {
-            val factor = (1.0 + cents / 280.0).coerceAtLeast(1.15)
+            val factor = 1.0 + cents / 280.0
             val second = if (up) alter(melody) { it.copy(seconds = it.seconds * factor) } else melody
             pair("2回のリズムは同じですか？", melody, second, listOf("同じ", "違う"), pattern)
         }
         EarExercise.TRANSPOSE -> {
-            val transpose = direction * random.nextInt(2, 8)
+            val transpose = (if (random.nextBoolean()) 1 else -1) * random.nextInt(2, 8)
             val second = melody.map { it.copy(note = it.note + transpose) }
             pair("キーを移したとき、旋律は同じですか？", melody,
                 if (up) alter(second) { it.copy(note = it.note + direction * size) } else second, listOf("同じ", "違う"), pattern)
@@ -202,6 +204,14 @@ fun synthesizeEarTones(phrases: List<List<EarTone>>, timbre: Int): FloatArray {
     return pcm
 }
 
+suspend fun playTrainingAudio(context: Context, pcm: FloatArray, rate: Int = TONE_RATE) {
+    withContext(Dispatchers.IO) {
+        val job = currentCoroutineContext()[Job]
+        Playback.play(context, AudioInfo(rate, 1, pcm.size.toLong()), 0, null, Preferences.read(context),
+            { first, count -> pcm.copyOfRange(first.toInt(), first.toInt() + count) }, {}, { job?.cancel(); Unit })
+    }
+}
+
 @Composable
 fun EarTrainingScreen(seed: PracticeSeed?, clearSeed: () -> Unit) {
     val context = LocalContext.current
@@ -227,10 +237,7 @@ fun EarTrainingScreen(seed: PracticeSeed?, clearSeed: () -> Unit) {
         job = scope.launch {
             try {
                 withContext(Dispatchers.Default) {
-                    val pcm = synthesizeEarTones(phrases, question.timbre)
-                    val current = currentCoroutineContext()[Job]
-                    Playback.play(context, AudioInfo(TONE_RATE, 1, pcm.size.toLong()), 0, null, Preferences.read(context),
-                        { first, count -> pcm.copyOfRange(first.toInt(), first.toInt() + count) }, {}, { current?.cancel(); Unit })
+                    playTrainingAudio(context, synthesizeEarTones(phrases, question.timbre))
                 }
                 if (counted) heard = true
             } catch (exception: CancellationException) {

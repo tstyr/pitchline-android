@@ -188,6 +188,26 @@ class EditorUiTest {
         reference.delete()
     }
 
+    @Test fun karaokeRecordsCanBeEnteredAndReopenedWithoutAnImage() {
+        compose.onNodeWithTag("nav-library").performClick()
+        compose.onNodeWithText("カラオケ採点").performClick()
+        compose.onNodeWithText("記録を追加").performClick()
+        compose.onNodeWithTag("karaoke-song").performScrollTo().performTextReplacement("Pitchline test song")
+        compose.onNodeWithTag("karaoke-mode").performScrollTo().performTextReplacement("Test mode")
+        compose.onNodeWithTag("karaoke-total").performScrollTo().performTextReplacement("93.125")
+        compose.onNodeWithText("保存").performClick()
+        compose.waitUntil(8_000) {
+            compose.onAllNodes(androidx.compose.ui.test.hasText("Pitchline test song")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("nav-home").performClick()
+        compose.onNodeWithTag("nav-library").performClick()
+        compose.waitUntil(8_000) {
+            compose.onAllNodes(androidx.compose.ui.test.hasText("Pitchline test song")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Pitchline test song").assertIsDisplayed()
+        compose.onNodeWithText("DAM  ·  Test mode").assertIsDisplayed()
+    }
+
     @Test fun separatesBeforeAnalysisThroughTheForegroundServiceAndCanOpenTheOriginalLater() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         android.os.ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(
