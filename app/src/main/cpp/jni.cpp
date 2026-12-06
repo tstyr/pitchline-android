@@ -82,6 +82,17 @@ Java_com_pitchline_android_NativeDsp_magnitudeSpectrum(JNIEnv* env, jobject, jfl
     });
 }
 
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_pitchline_android_NativeDsp_cepstralProminence(JNIEnv* env, jobject, jfloatArray input, jint rate, jfloat hz) {
+    try {
+        Floats spectrum(env, input);
+        return pitchline::cepstralProminence(spectrum.data(), spectrum.length(), rate, hz);
+    } catch (const std::bad_alloc&) {
+        if (!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/lang/OutOfMemoryError"), "DSP memory");
+        return 0;
+    }
+}
+
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_pitchline_android_NativeDsp_resample(JNIEnv* env, jobject, jfloatArray input, jint channels,
                                               jint sourceRate, jint destinationRate, jdouble first, jint outputFrames) {

@@ -12,7 +12,7 @@ import kotlin.math.roundToInt
 @Serializable
 enum class TrackRole(val label: String) {
     REFERENCE("参考ボーカル"), TAKE("自分の歌唱"), PAST_TAKE("過去の歌唱"),
-    BACKING("伴奏"), EDITED("編集後の歌唱"),
+    BACKING("伴奏"), EDITED("編集後の歌唱"), MIDI("MIDIメロディー"),
 }
 
 @Serializable
@@ -68,6 +68,8 @@ data class VocalTrack(
     val visible: Boolean = true,
     val added: Long = System.currentTimeMillis(),
     val syncBySource: Map<String, VocalSync> = emptyMap(),
+    val details: TakeDetails = TakeDetails(),
+    val analysisEngine: PitchEngine? = null,
 ) {
     fun sync(source: String) = syncBySource[source] ?: VocalSync()
 }
@@ -80,6 +82,10 @@ data class ComparisonProject(
     val baseMuted: Boolean = false,
     val baseSolo: Boolean = false,
     val baseVisible: Boolean = true,
+    val correctMelodyId: String? = null,
+    val baselineTakeId: String? = null,
+    val growthReferenceSource: String? = null,
+    val phrases: List<MarkedPhrase> = emptyList(),
 )
 
 fun Analysis.pitchAt(seconds: Double, rate: Int): Float {

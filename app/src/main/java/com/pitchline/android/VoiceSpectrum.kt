@@ -10,6 +10,7 @@ import kotlin.math.log2
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 data class VoiceSpectrum(
     val hz: Float,
@@ -20,6 +21,8 @@ data class VoiceSpectrum(
     val slopeDbOctave: Double?,
     val estimatedFormants: List<Int>,
     val vibrato: VibratoEstimate?,
+    val hnrDb: Double?,
+    val cppDb: Float?,
 )
 
 fun analyzeSpectrum(file: File, info: AudioInfo, analysis: Analysis, time: Double): VoiceSpectrum? {
@@ -68,8 +71,36 @@ fun analyzeSpectrum(file: File, info: AudioInfo, analysis: Analysis, time: Doubl
     val formants = if (hz in 70f..330f && analysis.confidence[center] >= 0.82f && info.rate >= 10000) {
         estimateFormants(pcm, info.channels, info.rate)
     } else emptyList()
+    val periodic = hz in 68f..500f && analysis.confidence[center] >= 0.80f
     return VoiceSpectrum(hz, bins, binHz, harmonics, if (total > 0) weighted / total else null, slope,
-        formants, vibratoAround(analysis, center, info.rate))
+        formants, vibratoAround(analysis, center, info.rate),
+        if (periodic) periodicHnr(pcm, info, hz) else null,
+        if (periodic) NativeDsp.cepstralProminence(bins, info.rate, hz).takeIf { it > 0 } else null)
+}
+
+private fun periodicHnr(pcm: FloatArray, info: AudioInfo, hz: Float): Double? {
+    val frames = pcm.size / info.channels
+    val period = info.rate / hz
+    val skip = maxOf(1, info.rate / 22000)
+    var best = 0.0
+    for (lag in (period * 0.96f).roundToInt()..(period * 1.04f).roundToInt() step skip) {
+        var correlation = 0.0
+        var squareA = 0.0
+        var squareB = 0.0
+        for (channel in 0 until info.channels) {
+            val mean = (0 until frames).sumOf { pcm[it * info.channels + channel].toDouble() } / frames
+            for (i in lag until frames step skip) {
+                val a = pcm[i * info.channels + channel] - mean
+                val b = pcm[(i - lag) * info.channels + channel] - mean
+                correlation += a * b
+                squareA += a * a
+                squareB += b * b
+            }
+        }
+        val normal = sqrt(squareA * squareB)
+        if (normal > 1e-10) best = maxOf(best, correlation / normal)
+    }
+    return if (best < 0.12) null else best.coerceAtMost(0.999).let { 10 * log10(it / (1 - it)) }
 }
 
 private fun vibratoAround(analysis: Analysis, center: Int, rate: Int): VibratoEstimate? {

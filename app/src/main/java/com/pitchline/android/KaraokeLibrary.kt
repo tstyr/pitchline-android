@@ -83,6 +83,8 @@ private class KaraokeStore(private val context: Context) {
         return File(directory, "score-$key.image")
     }
 
+    fun imageUri(key: String): Uri = Uri.fromFile(image(key))
+
     fun bitmap(key: String): Bitmap? = try {
         ImageDecoder.decodeBitmap(ImageDecoder.createSource(image(key))) { decoder, info, _ ->
             val size = info.size
@@ -184,7 +186,7 @@ fun KaraokeLibrary() {
         }
     }
     editing?.let { old ->
-        KaraokeEntry(old, busy, error, { editing = null; error = null }) { next, photo, remove ->
+        KaraokeEntry(old, busy, error, old.imageKey?.let(store::imageUri), { editing = null; error = null }) { next, photo, remove ->
             busy = true
             error = null
             scope.launch {
@@ -222,7 +224,7 @@ fun KaraokeLibrary() {
 
 @Composable
 private fun KaraokeEntry(
-    score: KaraokeScore, busy: Boolean, error: String?, close: () -> Unit,
+    score: KaraokeScore, busy: Boolean, error: String?, savedImage: Uri?, close: () -> Unit,
     save: (KaraokeScore, Uri?, Boolean) -> Unit,
 ) {
     var service by remember(score) { mutableStateOf(score.service) }
@@ -233,11 +235,18 @@ private fun KaraokeEntry(
     var image by remember(score) { mutableStateOf<Uri?>(null) }
     var remove by remember(score) { mutableStateOf(false) }
     var validation by remember(score) { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var ocrStatus by remember(score) { mutableStateOf<String?>(null) }
+    var draft by remember(score) { mutableStateOf<KaraokeOcrDraft?>(null) }
+    var ocrError by remember(score) { mutableStateOf<String?>(null) }
     val metrics = remember(score) { mutableStateMapOf<KaraokeMetric, String>().apply { putAll(score.metrics) } }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
         if (it != null) {
             image = it
             remove = false
+            draft = null
+            ocrError = null
         }
     }
     AlertDialog(onDismissRequest = { if (!busy) close() }, title = { Text("採点記録") }, text = {
@@ -248,16 +257,40 @@ private fun KaraokeEntry(
             ScoreField("採点モード", mode, tag = "karaoke-mode") { mode = it }
             ScoreField("総合点", total, KeyboardType.Decimal, "karaoke-total") { total = it }
             KaraokeMetric.entries.forEach { metric -> ScoreField(metric.label, metrics[metric].orEmpty()) { metrics[metric] = it } }
-            TextButton(onClick = { picker.launch(arrayOf("image/*")) }, enabled = !busy) {
+            TextButton(onClick = { picker.launch(arrayOf("image/*")) }, enabled = !busy && ocrStatus == null) {
                 Text(if (image != null) "採点画像を選択済み" else "採点画像を選ぶ")
             }
-            if (image != null || (score.imageKey != null && !remove)) {
-                TextButton(onClick = { image = null; remove = true }, enabled = !busy) { Text("画像を外す") }
+            if (image != null || (savedImage != null && !remove)) {
+                val picture = image ?: savedImage
+                TextButton(onClick = {
+                    if (picture != null) {
+                        ocrStatus = "OCRを準備中…"
+                        ocrError = null
+                        scope.launch {
+                            try {
+                                draft = readKaraokeImage(context, picture) { ocrStatus = it }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                ocrError = failure.message ?: "画像から採点を読み取れません。"
+                            } finally {
+                                ocrStatus = null
+                            }
+                        }
+                    }
+                }, enabled = !busy && ocrStatus == null, modifier = Modifier.testTag("karaoke-ocr")) {
+                    Text("画像から読み取る")
+                }
+                TextButton(onClick = { image = null; remove = true; draft = null }, enabled = !busy && ocrStatus == null) {
+                    Text("画像を外す")
+                }
             }
+            ocrStatus?.let { Text(it) }
+            ocrError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             (error ?: validation)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
     }, confirmButton = {
-        TextButton(enabled = !busy, onClick = {
+        TextButton(enabled = !busy && ocrStatus == null, onClick = {
             val points = total.replace(',', '.').toDoubleOrNull()
             if (song.isBlank() || mode.isBlank() || points == null || points !in 0.0..100.0 ||
                 runCatching { LocalDate.parse(date) }.isFailure) {
@@ -269,6 +302,34 @@ private fun KaraokeEntry(
             }
         }) { Text(if (busy) "保存中…" else "保存") }
     }, dismissButton = { TextButton(close, enabled = !busy) { Text("キャンセル") } })
+    draft?.let { candidate ->
+        AlertDialog(onDismissRequest = { draft = null }, title = { Text("採点画像の読み取り結果") },
+            text = {
+                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    candidate.service?.let { Text(it.label) }
+                    candidate.song?.let { Text("曲名  $it") }
+                    candidate.mode?.let { Text("モード  $it") }
+                    candidate.date?.let { Text("日付  $it") }
+                    candidate.total?.let { Text("総合点  $it") }
+                    candidate.metrics.forEach { (key, value) -> Text("${key.label}  $value") }
+                    if (!candidate.hasValues) Text("採点項目の候補を特定できませんでした。")
+                    HorizontalDivider()
+                    Text(candidate.recognized, style = MaterialTheme.typography.bodySmall)
+                }
+            }, confirmButton = {
+                TextButton(enabled = candidate.hasValues, onClick = {
+                    candidate.service?.let { service = it }
+                    candidate.song?.let { song = it }
+                    candidate.mode?.let { mode = it }
+                    candidate.date?.let { date = it }
+                    candidate.total?.let { total = it }
+                    metrics.putAll(candidate.metrics)
+                    draft = null
+                }) { Text("入力欄に反映") }
+            }, dismissButton = { TextButton({ draft = null }) { Text("閉じる") } })
+    }
+
 }
 
 @Composable

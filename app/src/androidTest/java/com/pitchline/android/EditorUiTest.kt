@@ -190,7 +190,7 @@ class EditorUiTest {
 
     @Test fun karaokeRecordsCanBeEnteredAndReopenedWithoutAnImage() {
         compose.onNodeWithTag("nav-library").performClick()
-        compose.onNodeWithText("カラオケ採点").performClick()
+        compose.onNodeWithText("カラオケ採点").performScrollTo().performClick()
         compose.onNodeWithText("記録を追加").performClick()
         compose.onNodeWithTag("karaoke-song").performScrollTo().performTextReplacement("Pitchline test song")
         compose.onNodeWithTag("karaoke-mode").performScrollTo().performTextReplacement("Test mode")

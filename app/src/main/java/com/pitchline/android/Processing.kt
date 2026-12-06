@@ -16,6 +16,7 @@ object Processing {
         file: File, info: AudioInfo, engine: PitchEngine = PitchEngine.PRECISE,
         detectPitch: Boolean = true, progress: Progress,
     ): Analysis {
+        require(engine != PitchEngine.RMVPE || !detectPitch)
         val hop = (info.rate * 0.012).roundToInt()
         val total = (info.frames + hop - 1) / hop
         require(total in 1..2_000_000) { "解析可能な再生時間を超えています" }

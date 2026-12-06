@@ -128,7 +128,7 @@ private val lightPalette = lightColorScheme(
     onSurface = Color(0xFF24242A), onSurfaceVariant = Color(0xFF505463), outline = Color(0xFFBFC2CA),
 )
 
-private enum class LibraryTab(val title: String) { PROJECTS("プロジェクト"), RECORDINGS("録音"), KARAOKE("カラオケ採点") }
+private enum class LibraryTab(val title: String) { PROJECTS("プロジェクト"), SONGS("楽曲"), RECORDINGS("録音"), REFERENCES("参考音源"), GROWTH("成長記録"), KARAOKE("カラオケ採点") }
 
 private enum class Destination(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector) {
     HOME("ホーム", Icons.Default.Home), STUDIO("スタジオ", Icons.Default.Build),
@@ -155,14 +155,27 @@ private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel 
     var practice by remember { mutableStateOf<PracticeSeed?>(null) }
     var voicePractice by rememberSaveable { mutableStateOf(false) }
     var libraryTab by rememberSaveable { mutableStateOf(LibraryTab.PROJECTS) }
+    var growthProject by rememberSaveable { mutableStateOf<String?>(null) }
     val vocalState by vocal.state.collectAsStateWithLifecycle()
     val compareRecording: ((PracticeRecording) -> Unit)? = if (session.editor == null) null else { recording ->
         model.setStudioMode(StudioMode.COMPARISON)
         destination = Destination.STUDIO
-        model.addTrack(vocal.recordingUri(recording.id), TrackRole.TAKE, recording.label)
+        val date = java.time.Instant.ofEpochMilli(recording.added).atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+        model.addTrack(vocal.recordingUri(recording.id), TrackRole.TAKE, recording.label,
+            TakeDetails(recordedOn = date.toString(), separation = SeparationUsed.NO))
+    }
+    val openTrackFromLibrary: (String, String?) -> Unit = { id, track ->
+        destination = Destination.STUDIO
+        model.openComparisonTrack(id, track)
     }
     val trackPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) model.addTrack(uri, trackRole)
+    }
+    val backup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) model.backupProject(uri)
+    }
+    val restore = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.restoreProject(uri)
     }
     var exportSource by rememberSaveable { mutableStateOf(ExportSource.MIX) }
     var exportFormat by rememberSaveable { mutableStateOf(ExportFormat.WAV) }
@@ -241,21 +254,38 @@ private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel 
                             when (destination) {
                                 Destination.HOME, Destination.LIBRARY -> {
                                     val library = destination == Destination.LIBRARY
-                                    if (library) Row(Modifier.padding(horizontal = 8.dp)) {
+                                    if (library) Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)) {
                                         LibraryTab.entries.forEach { tab ->
                                             SmallAction(tab.title, !locked, libraryTab == tab) { libraryTab = tab }
                                         }
                                     }
+                                    if (library && libraryTab == LibraryTab.PROJECTS) {
+                                        TextButton(onClick = { restore.launch(arrayOf("application/zip", "application/octet-stream")) },
+                                            enabled = !locked, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                            Text("バックアップを復元")
+                                        }
+                                    }
                                     if (library && libraryTab == LibraryTab.RECORDINGS) {
                                         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
+                                            Label("練習録音", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                                             RecordingRows(vocalState.recent, vocal, compareRecording, !locked && !vocalState.recording)
+                                            Label("楽曲の歌唱テイク", fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(top = 16.dp))
+                                            TrackLibrary(session.recent, model, references = false, enabled = !locked, open = openTrackFromLibrary)
+                                        }
+                                    } else if (library && libraryTab == LibraryTab.REFERENCES) {
+                                        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
+                                            Label("リファレンス音源", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                                            TrackLibrary(session.recent, model, references = true, enabled = !locked, open = openTrackFromLibrary)
                                         }
                                     } else if (library && libraryTab == LibraryTab.KARAOKE) {
                                         KaraokeLibrary()
                                     } else Home(
                                         session, !locked, { model.setStudioMode(StudioMode.EDIT); open() },
                                         { id ->
-                                            model.setStudioMode(StudioMode.EDIT)
+                                            val growth = library && libraryTab == LibraryTab.GROWTH
+                                            model.setStudioMode(if (growth) StudioMode.COMPARISON else StudioMode.EDIT)
+                                            if (growth) growthProject = id
                                             if (editor?.project?.id == id) destination = Destination.STUDIO else model.open(id)
                                         },
                                         onSettings = { dialog = "settings" }, onCutter = { model.pause(); cutterOpen = true },
@@ -263,12 +293,18 @@ private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel 
                                         onCompare = { model.setStudioMode(StudioMode.COMPARISON); open() },
                                         onTrain = { model.pause(); voicePractice = false; destination = Destination.TRAINING },
                                         library = library, latestPractice = vocalState.recent.firstOrNull(),
+                                        libraryHeading = if (library) libraryTab.title else null,
                                     )
                                 }
                                 Destination.STUDIO -> if (editor != null) {
                                     Editor(session, editor, model, !locked, { dialog = it }, leaveEditor, fullscreen,
                                         { fullscreen = !fullscreen },
-                                        { role -> trackRole = role; trackPicker.launch(audioTypes) },
+                                        { role ->
+                                            trackRole = role
+                                            trackPicker.launch(if (role == TrackRole.MIDI) {
+                                                arrayOf("audio/midi", "audio/x-midi", "application/x-midi", "application/octet-stream")
+                                            } else audioTypes)
+                                        },
                                         { seed -> model.pause(); practice = seed; voicePractice = false; destination = Destination.TRAINING })
                                 } else {
                                     Home(session, !locked, { model.setStudioMode(StudioMode.EDIT); open() }, model::open,
@@ -331,6 +367,12 @@ private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel 
                 }
             }
         }
+        session.editor?.takeIf { it.project.id == growthProject }?.let { project ->
+            if (!locked) GrowthDialog(project, model) { growthProject = null }
+        }
+        session.pendingMidi?.let { pending ->
+            MidiImportDialog(pending, !locked, model::closeMidi) { model.addMidi(pending, it) }
+        }
         val editor = session.editor
         if (session.pendingImport != null) ImportDialog(model::dismissImport) { mode ->
             if (mode != null && Build.VERSION.SDK_INT >= 33 &&
@@ -342,7 +384,11 @@ private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel 
             } else model.confirmImport(mode)
         }
         when (dialog) {
-            "settings" -> SettingsDialog(session.prefs, model, !locked, { dialog = "" }, { dialog = "separate" })
+            "settings" -> SettingsDialog(session.prefs, model, !locked, { dialog = "" }, { dialog = "separate" },
+                editor?.let { current -> {
+                    dialog = ""
+                    backup.launch(current.project.name.substringBeforeLast('.') + ".pitchline.zip")
+                } })
             "separate" -> SeparationDialog(editor, model, !locked, { dialog = "" }) { mode, only ->
                 dialog = ""
                 if (Build.VERSION.SDK_INT >= 33 &&
@@ -381,7 +427,7 @@ private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel 
 private fun Home(
     session: Session, enabled: Boolean, onOpen: () -> Unit, onProject: (String) -> Unit, onSettings: () -> Unit, onCutter: () -> Unit,
     onAnalyze: () -> Unit, onCompare: () -> Unit, onTrain: () -> Unit, library: Boolean,
-    latestPractice: PracticeRecording? = null,
+    latestPractice: PracticeRecording? = null, libraryHeading: String? = null,
 ) {
     Row(Modifier.fillMaxWidth().height(57.dp).padding(horizontal = 17.dp), verticalAlignment = Alignment.CenterVertically) {
         if (library) Label("ライブラリ", fontSize = 20.sp, fontWeight = FontWeight.SemiBold) else Brand()
@@ -417,7 +463,7 @@ private fun Home(
                     }
                     Spacer(Modifier.height(12.dp))
                 }
-                Label(if (library) "編集・比較プロジェクト" else "最近のプロジェクト", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = dim)
+                Label(libraryHeading ?: if (library) "編集・比較プロジェクト" else "最近のプロジェクト", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = dim)
                 Spacer(Modifier.height(9.dp))
                 Divider()
                 if (session.recent.isEmpty()) Label("プロジェクトはまだありません", color = dim, fontSize = 13.sp,
@@ -567,7 +613,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.Editor(
             else SmallAction("キー差補正", enabled, adjustKey) { adjustKey = !adjustKey }
         }
         Divider()
-        if (mode == StudioMode.ANALYSIS) AnalysisBar(editor, model, enabled)
+        if (mode == StudioMode.ANALYSIS) AnalysisBar(editor, model, enabled, session.loopRange)
         else ComparisonBar(session, editor, model, enabled, addTrack, train)
     }
     Divider()
@@ -721,7 +767,9 @@ private fun Parameter(
 private fun Int.signed() = if (this > 0) "+$this" else toString()
 
 @Composable
-private fun SettingsDialog(prefs: Preferences, model: MainModel, unlocked: Boolean, close: () -> Unit, models: () -> Unit) {
+private fun SettingsDialog(
+    prefs: Preferences, model: MainModel, unlocked: Boolean, close: () -> Unit, models: () -> Unit, backup: (() -> Unit)?,
+) {
     AlertDialog(onDismissRequest = close, title = { Label("設定") }, confirmButton = { TextButton(close) { Label("閉じる") } },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -737,7 +785,9 @@ private fun SettingsDialog(prefs: Preferences, model: MainModel, unlocked: Boole
                 }
                 SettingSwitch("高コントラスト", prefs.highContrast) { model.settings(prefs.copy(highContrast = it)) }
                 Divider()
+                if (backup != null) TextButton(backup, enabled = unlocked) { Label("プロジェクトをバックアップ") }
                 TextButton(models, enabled = unlocked) { Label("分離モデル管理") }
+                TextButton(onClick = model::deleteRmvpe, enabled = unlocked && model.hasRmvpe()) { Label("AI解析モデルを削除") }
                 TextButton(onClick = model::clearRenders, enabled = unlocked) { Label("プレビューキャッシュを削除") }
             }
         }, containerColor = panel)

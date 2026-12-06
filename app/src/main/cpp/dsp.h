@@ -18,6 +18,7 @@ std::vector<PitchEstimate> trackPitch(const float* audio, int frames, int channe
 std::vector<Pitch> detect(const float* audio, int frames, int channels, int rate, int hop, int first, int count);
 std::vector<float> resynthesize(const float* audio, int frames, int channels, int rate, int hop,
                                 int origin, const float* f0, const float* cents, const float* formant, int count);
+float cepstralProminence(const float* magnitudes, int bins, int sampleRate, float hz);
 std::vector<float> magnitudeSpectrum(const float* audio, int frames, int channels);
 std::vector<float> resample(const float* audio, int frames, int channels, int sourceRate,
                             int destinationRate, double firstSourceFrame, int outputFrames);

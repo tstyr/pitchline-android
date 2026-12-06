@@ -45,7 +45,7 @@ enum class EarExercise(val label: String) {
 }
 
 data class EarTone(val note: Float, val seconds: Double = 0.24)
-data class PracticeSeed(val name: String, val exercise: EarExercise, val melody: List<EarTone>)
+data class PracticeSeed(val name: String, val exercise: EarExercise, val melody: List<EarTone>, val projectId: String? = null)
 
 fun practiceSeed(editor: EditorState, region: PracticeRegion): PracticeSeed {
     val step = editor.analysis.hop.toDouble() / editor.project.info.rate
@@ -61,7 +61,7 @@ fun practiceSeed(editor: EditorState, region: PracticeRegion): PracticeSeed {
         PracticeFinding.JUMP, PracticeFinding.LANDING -> EarExercise.INTERVAL
         PracticeFinding.LEVEL -> EarExercise.MEMORY
     }
-    return PracticeSeed("${editor.project.name}  ${timeLabel(region.start, true)}", exercise, melody)
+    return PracticeSeed("${editor.project.name}  ${timeLabel(region.start, true)}", exercise, melody, editor.project.id)
 }
 
 data class EarQuestion(
@@ -253,6 +253,14 @@ fun EarTrainingScreen(seed: PracticeSeed?, clearSeed: () -> Unit) {
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("音感トレーニング", style = MaterialTheme.typography.headlineSmall)
+        val recommended = remember(history.attempts) {
+            EarExercise.entries.map { it to readEarHistory(context, it) }.filter { it.second.attempts >= 4 }
+                .minByOrNull { it.second.correct.toDouble() / it.second.attempts }
+                ?.takeIf { it.second.correct < it.second.attempts * 0.80 }?.first
+        }
+        if (seed == null && recommended != null && recommended != exercise) {
+            TextButton(onClick = { exercise = recommended }, enabled = !playing) { Text("苦手を練習  ${recommended.label}") }
+        }
         MenuField("種目", exercise.label, EarExercise.entries, EarExercise::label) { next ->
             if (!playing) exercise = next
         }
@@ -294,6 +302,7 @@ fun EarTrainingScreen(seed: PracticeSeed?, clearSeed: () -> Unit) {
                     answer = index
                     history = history.record(index == question.answer, question.pattern, manual == null && adaptive)
                     history.save(context, exercise)
+                    addPracticeResult(context, seed?.projectId, index == question.answer)
                 }, enabled = heard && answer == null && !playing, modifier = Modifier.fillMaxWidth(),
             ) { Text(option) }
         }

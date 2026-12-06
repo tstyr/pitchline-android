@@ -100,6 +100,80 @@ class DeviceAudioTest {
         }
     }
 
+    @Test fun rmvpeDownloadsAndRunsOnAndroidCpu() = runBlocking {
+        val directory = File(context.cacheDir, "rmvpe-test").apply { mkdirs() }
+        try {
+            val fixture = fixture(directory, "wav")
+            val source = File(directory, "vocal.pcm")
+            val info = AudioImport.decode(context, Uri.fromFile(fixture), source) {}
+            val model = RmvpeModel.prepare(context) {}
+            assertTrue(RmvpeModel.downloaded(context))
+            val start = android.os.SystemClock.elapsedRealtime()
+            val result = analyzeRmvpe(model, source, info) {}
+            val elapsed = android.os.SystemClock.elapsedRealtime() - start
+            val memory = File("/proc/self/status").useLines { lines -> lines.firstOrNull { it.startsWith("VmHWM") } }
+            android.util.Log.i("PitchlineBenchmark", "RMVPE Android: ${info.seconds} s in ${elapsed} ms, $memory")
+            assertEquals(PitchEngine.RMVPE, result.engine)
+            assertTrue(result.f0.count { it in 207f..224f } >= 45)
+            assertTrue(result.rawConfidence!!.any { it > 0.5f })
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun midiSynthesisAndSpectrogramUseRealSignal() = runBlocking {
+        val directory = File(context.cacheDir, "spectrum-test").apply { mkdirs() }
+        try {
+            val source = File(directory, "midi.pcm")
+            val (info, midi) = renderMidi(MidiLine(0, 0, listOf(MidiNote(0.20, 0.90, 60, 100)), false), source) {}
+            assertEquals(0f, midi.pitchAt(0.10, info.rate))
+            assertEquals(261.63f, midi.pitchAt(0.50, info.rate), 0.1f)
+            val analysis = Processing.analyze(source, info) {}
+            assertEquals(261.63f, analysis.pitchAt(0.50, info.rate), 2f)
+            val cache = SpectrogramCache()
+            val tile = SpectrogramTile(0.0, 1.0, 120)
+            val lane = cache.get(source, info, tile, VocalSync(), 0xff7ad7c3.toInt())
+            val bitmap = lane.bitmap
+            val pixels = IntArray(bitmap.width * bitmap.height)
+            bitmap.readPixels(pixels)
+            assertEquals(120, bitmap.width)
+            assertTrue(pixels.toSet().size > 20)
+            assertTrue(cache.get(source, info, tile, VocalSync(), 0xff7ad7c3.toInt()).bitmap === bitmap)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun portableArchiveKeepsTheOldProjectAndRestoresACopy() = runBlocking {
+        val store = ProjectStore(context)
+        val originalId = store.newId()
+        val restoredId = store.newId()
+        val original = store.directory(originalId).apply { mkdirs() }
+        val restored = store.directory(restoredId).apply { mkdirs() }
+        try {
+            val info = AudioInfo(16000, 1, 160)
+            PcmWriter(store.original(originalId)).use { it.write(FloatArray(160) { 0.15f }) }
+            val notes = NoteHistory(listOf(Note(1, 0, 1, 57f)))
+            val project = Project(originalId, "", "Archive fixture", info, notes)
+            store.writeAnalysis(originalId, "original",
+                Analysis(160, floatArrayOf(220f), floatArrayOf(1f), floatArrayOf(0.15f), 0f))
+            store.save(project)
+            store.saveComparison(originalId, ComparisonProject(phrases = listOf(MarkedPhrase(0.0, 0.01, PhraseVowel.A))))
+            val archive = java.io.ByteArrayOutputStream()
+            writeProjectArchive(original, archive) {}
+            extractProjectArchive(archive.toByteArray().inputStream(), restored)
+            val copy = store.adoptArchive(restoredId)
+            assertEquals(originalId, store.load(originalId).id)
+            assertEquals(restoredId, copy.id)
+            assertEquals(project.history, copy.history)
+            assertEquals(PhraseVowel.A, store.loadComparison(restoredId).phrases.single().vowel)
+            assertEquals(220f, store.readAnalysis(copy).f0.single())
+        } finally {
+            store.deleteProject(restoredId)
+            store.deleteProject(originalId)
+        }
+    }
+
     private fun fixture(directory: File, extension: String) = File(directory, "reference.$extension").apply {
         test.context.assets.open(name).use { input -> outputStream().use { input.copyTo(it) } }
     }

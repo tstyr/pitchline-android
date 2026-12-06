@@ -427,6 +427,43 @@ std::vector<float> magnitudeSpectrum(const float* audio, int frames, int channel
     return result;
 }
 
+float cepstralProminence(const float* magnitudes, int bins, int sampleRate, float hz) {
+    if (bins < 33 || bins > 16385 || sampleRate <= 0 || hz <= 0) return 0;
+    const int size = 2 * (bins - 1);
+    if ((size & (size - 1)) != 0) return 0;
+    std::vector<std::complex<float>> cepstrum(size);
+    for (int i = 0; i < bins; ++i) {
+        const float value = 20 * std::log10(std::max(1e-6f, magnitudes[i]));
+        cepstrum[i] = value;
+        if (i > 0 && i < bins - 1) cepstrum[size - i] = value;
+    }
+    fft(cepstrum, true);
+    const float period = sampleRate / hz;
+    const int low = std::max(2, static_cast<int>(sampleRate * 0.002));
+    const int high = std::min(size / 2 - 1, static_cast<int>(sampleRate * 0.017));
+    const int nearLow = std::max(low, static_cast<int>(period * 0.83f));
+    const int nearHigh = std::min(high, static_cast<int>(period * 1.17f));
+    if (nearLow >= nearHigh) return 0;
+    int peak = nearLow;
+    for (int i = nearLow + 1; i <= nearHigh; ++i) if (cepstrum[i].real() > cepstrum[peak].real()) peak = i;
+    double sumX = 0, sumY = 0, sumXX = 0, sumXY = 0;
+    int count = 0;
+    for (int i = low; i <= high; ++i) {
+        if (i >= nearLow && i <= nearHigh) continue;
+        const double y = cepstrum[i].real();
+        sumX += i;
+        sumY += y;
+        sumXX += static_cast<double>(i) * i;
+        sumXY += i * y;
+        ++count;
+    }
+    const double variance = count * sumXX - sumX * sumX;
+    if (count < 5 || variance <= 0) return 0;
+    const double slope = (count * sumXY - sumX * sumY) / variance;
+    const double baseline = (sumY - slope * sumX) / count + slope * peak;
+    return static_cast<float>(std::max(0.0, cepstrum[peak].real() - baseline));
+}
+
 std::vector<float> resample(const float* audio, int frames, int channels, int sourceRate,
                             int destinationRate, double firstSourceFrame, int outputFrames) {
     std::vector<float> output(outputFrames * channels);

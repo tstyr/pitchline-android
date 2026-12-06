@@ -25,7 +25,10 @@ sealed interface SeparationStatus {
     data object Idle : SeparationStatus
     data class Running(val text: String, val percent: Int, val request: String = "", val acknowledged: Boolean = true,
         val elapsedSeconds: Int = 0) : SeparationStatus
-    data class Finished(val id: String?, val message: String, val openResult: Boolean = false, val request: String = "") : SeparationStatus
+    data class Finished(
+        val id: String?, val message: String, val openResult: Boolean = false, val request: String = "",
+        val inspection: PitchEngine? = null, val trackId: String? = null,
+    ) : SeparationStatus
 }
 
 class SeparationService : Service() {
@@ -44,22 +47,25 @@ class SeparationService : Service() {
         }
         if (task?.isActive == true) return START_NOT_STICKY
         val mode = SeparationMode.entries.firstOrNull { it.key == intent?.getStringExtra("mode") }
-        if (mode == null) { stopSelf(); return START_NOT_STICKY }
+        val engine = PitchEngine.entries.firstOrNull { it.name == intent?.getStringExtra("engine") }
+        if (mode == null && engine == null) { stopSelf(); return START_NOT_STICKY }
+        val trackId = intent?.getStringExtra("track")
+        val actionLabel = if (engine == null) "分離" else "音程解析"
         request = intent?.getStringExtra("request").orEmpty()
         val existingId = intent?.getStringExtra("project")
         val importUri = intent?.getStringExtra("import")?.let(Uri::parse)
-        notifications.createNotificationChannel(NotificationChannel(channel, "ボーカル分離", NotificationManager.IMPORTANCE_LOW))
+        notifications.createNotificationChannel(NotificationChannel(channel, "音源処理", NotificationManager.IMPORTANCE_LOW))
         try {
             val type = if (Build.VERSION.SDK_INT >= 35 && (existingId != null || importUri != null))
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            if (Build.VERSION.SDK_INT >= 29) startForeground(notificationId, notification("分離の準備中", -1), type)
-            else startForeground(notificationId, notification("分離の準備中", -1))
+            if (Build.VERSION.SDK_INT >= 29) startForeground(notificationId, notification("${actionLabel}の準備中", -1), type)
+            else startForeground(notificationId, notification("${actionLabel}の準備中", -1))
         } catch (error: Exception) {
-            finish(SeparationStatus.Finished(null, "分離を開始できません: ${error.message.orEmpty()}", request = request))
+            finish(SeparationStatus.Finished(null, "${actionLabel}を開始できません: ${error.message.orEmpty()}", request = request))
             launches[request]?.complete(Unit)
             stopSelf(); return START_NOT_STICKY
         }
-        updates.value = SeparationStatus.Running("分離の準備中", -1, request)
+        updates.value = SeparationStatus.Running("${actionLabel}の準備中", -1, request)
         launches[request]?.complete(Unit)
         val started = SystemClock.elapsedRealtime()
         ticker = scope.launch {
@@ -86,35 +92,43 @@ class SeparationService : Service() {
                     val info = AudioImport.decode(this@SeparationService, importUri, store.original(id)) { update("音声を読み込み中", it) }
                     Project(id, importUri.toString(), name, info, NoteHistory(emptyList()), originalAnalyzed = false)
                 } else existingId?.let(store::load)
-                val graph = ModelStore(this@SeparationService).prepareDetailed(mode) { update(it.text, it.fraction) }
-                ensureActive()
-                if (project == null) SeparationStatus.Finished(null, "${mode.label}モデルを保存しました", request = request)
-                else {
-                    val previous = project.stems[mode.key]
-                    val updated = if (previous == null) {
-                        val key = "${mode.key}-${store.newId()}"
-                        pending = project.id to key
-                        val vocal = store.vocal(project.id, key)
-                        val backing = store.backing(project.id, key)
-                        update("推論エンジンを準備中")
-                        Separator.separate(graph, store.original(project.id), vocal, backing, project.info, mode,
-                            stage = { title -> update(title) }) { update("ボーカルを分離中", it) }
-                        val analysis = Processing.analyze(vocal, project.info) { update("ボーカルの音程を解析中", it) }
-                        store.writeAnalysis(project.id, key, analysis)
-                        project.copy(stems = project.stems + (mode.key to Stems(key, NoteHistory(segment(analysis)))))
-                    } else project
+                if (engine != null) {
+                    val source = requireNotNull(project) { "解析するプロジェクトがありません" }
+                    inspectSource(store, source, engine, trackId)
+                    SeparationStatus.Finished(source.id, "音程解析が完了しました", request = request,
+                        inspection = engine, trackId = trackId)
+                } else {
+                    val separationMode = requireNotNull(mode)
+                    val graph = ModelStore(this@SeparationService).prepareDetailed(separationMode) { update(it.text, it.fraction) }
                     ensureActive()
-                    store.save(updated.copy(source = mode.key, modified = System.currentTimeMillis()))
-                    pending = null
-                    imported = true
-                    SeparationStatus.Finished(project.id, "ボーカル分離が完了しました", importUri != null, request)
+                    if (project == null) SeparationStatus.Finished(null, "${separationMode.label}モデルを保存しました", request = request)
+                    else {
+                        val previous = project.stems[separationMode.key]
+                        val updated = if (previous == null) {
+                            val key = "${separationMode.key}-${store.newId()}"
+                            pending = project.id to key
+                            val vocal = store.vocal(project.id, key)
+                            val backing = store.backing(project.id, key)
+                            update("推論エンジンを準備中")
+                            Separator.separate(graph, store.original(project.id), vocal, backing, project.info, separationMode,
+                                stage = { title -> update(title) }) { update("ボーカルを分離中", it) }
+                            val analysis = Processing.analyze(vocal, project.info) { update("ボーカルの音程を解析中", it) }
+                            store.writeAnalysis(project.id, key, analysis)
+                            project.copy(stems = project.stems + (separationMode.key to Stems(key, NoteHistory(segment(analysis)))))
+                        } else project
+                        ensureActive()
+                        store.save(updated.copy(source = separationMode.key, modified = System.currentTimeMillis()))
+                        pending = null
+                        imported = true
+                        SeparationStatus.Finished(project.id, "ボーカル分離が完了しました", importUri != null, request)
+                    }
                 }
             } catch (_: CancellationException) {
                 SeparationStatus.Finished(null, "キャンセルしました", request = request)
             } catch (_: OutOfMemoryError) {
-                SeparationStatus.Finished(null, "メモリ不足で分離を中断しました", request = request)
+                SeparationStatus.Finished(null, "メモリ不足で${actionLabel}を中断しました", request = request)
             } catch (error: Exception) {
-                SeparationStatus.Finished(null, "分離エラー: ${error.message.orEmpty()}", request = request)
+                SeparationStatus.Finished(null, "${actionLabel}エラー: ${error.message.orEmpty()}", request = request)
             } finally {
                 if (wakeLock.isHeld) wakeLock.release()
                 pending?.let { (id, key) -> store.deleteStem(id, key) }
@@ -133,6 +147,35 @@ class SeparationService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private suspend fun inspectSource(store: ProjectStore, project: Project, engine: PitchEngine, trackId: String?) {
+        val comparison = if (trackId == null) null else store.loadComparison(project.id)
+        val track = comparison?.tracks?.firstOrNull { it.id == trackId }
+        if (trackId != null) require(track != null && track.role != TrackRole.BACKING && track.role != TrackRole.MIDI) {
+            "解析する録音がありません"
+        }
+        val info = track?.info ?: project.info
+        val file = if (track == null) store.vocal(project) else store.trackAudio(project.id, track.id)
+        val analysis = store.cachedInspection(project, engine, trackId) ?: run {
+            val value = if (engine == PitchEngine.RMVPE) {
+                val model = RmvpeModel.prepare(this) { update(it.text, it.fraction) }
+                analyzeRmvpe(model, file, info) { update("AIで音程を解析中", it) }
+            } else Processing.analyze(file, info, engine) { update("音程を解析中", it) }
+            currentCoroutineContext().ensureActive()
+            store.writeInspection(project, engine, value, trackId)
+            value
+        }
+        if (track != null && comparison != null) {
+            val clock = track.sync(project.analysisKey)
+            val next = if (clock != VocalSync() && clock.confidence == null) clock
+                else alignVocals(store.readAnalysis(project), project.info, analysis, track.info) { update("録音を再同期中", it) }
+                    .copy(anchors = clock.anchors, confirmedKeyCents = clock.confirmedKeyCents)
+            currentCoroutineContext().ensureActive()
+            store.saveComparison(project.id, comparison.copy(tracks = comparison.tracks.map {
+                if (it.id != track.id) it else it.copy(analysisEngine = engine, syncBySource = it.syncBySource + (project.analysisKey to next))
+            }))
+        }
     }
 
     private fun finish(completion: SeparationStatus.Finished) {
@@ -161,7 +204,7 @@ class SeparationService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) { task?.cancel(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
     override fun onDestroy() {
         scope.cancel()
-        finish(SeparationStatus.Finished(null, "分離処理が中断されました。再試行してください", request = request))
+        finish(SeparationStatus.Finished(null, "音源処理が中断されました。再試行してください", request = request))
         super.onDestroy()
     }
     companion object {
@@ -174,18 +217,24 @@ class SeparationService : Service() {
         fun consumed(result: SeparationStatus.Finished) { updates.compareAndSet(result, SeparationStatus.Idle) }
         suspend fun start(context: Context, mode: SeparationMode, projectId: String?) = begin(context, mode, projectId, null)
         suspend fun import(context: Context, mode: SeparationMode, uri: Uri) = begin(context, mode, null, uri)
-        private suspend fun begin(context: Context, mode: SeparationMode, projectId: String?, uri: Uri?) {
-            check(updates.value !is SeparationStatus.Running) { "分離処理が実行中です" }
+        suspend fun inspect(context: Context, project: String, engine: PitchEngine, track: String?) =
+            begin(context, null, project, null, engine, track)
+
+        private suspend fun begin(
+            context: Context, mode: SeparationMode?, projectId: String?, uri: Uri?, engine: PitchEngine? = null, track: String? = null,
+        ) {
+            check(updates.value !is SeparationStatus.Running) { "音源処理が実行中です" }
             val token = UUID.randomUUID().toString()
             val launched = CompletableDeferred<Unit>().also { launches[token] = it }
-            updates.value = SeparationStatus.Running("分離サービスを開始中", -1, token, acknowledged = false)
+            updates.value = SeparationStatus.Running("音源処理サービスを開始中", -1, token, acknowledged = false)
             try {
                 context.startForegroundService(Intent(context, SeparationService::class.java)
-                    .putExtra("mode", mode.key).putExtra("project", projectId).putExtra("import", uri?.toString()).putExtra("request", token))
+                    .putExtra("mode", mode?.key).putExtra("project", projectId).putExtra("import", uri?.toString()).putExtra("request", token)
+                    .putExtra("engine", engine?.name).putExtra("track", track))
                 withTimeout(15_000) { launched.await() }
             } catch (error: Exception) {
                 context.stopService(Intent(context, SeparationService::class.java))
-                val message = if (error is TimeoutCancellationException) "分離サービスが応答しません。再試行してください" else error.message.orEmpty()
+                val message = if (error is TimeoutCancellationException) "音源処理サービスが応答しません。再試行してください" else error.message.orEmpty()
                 updates.value = SeparationStatus.Finished(null, message, request = token)
                 throw IOException(message, error)
             } finally { launches.remove(token) }

@@ -86,15 +86,24 @@ class ProjectStore(context: Context) {
     fun deleteTrack(id: String, track: String) {
         trackAudio(id, track).delete()
         analysisFile(id, "track-$track").delete()
+        PitchEngine.entries.forEach { analysisFile(id, inspectionKey("track-$track", it)).delete() }
     }
 
-    fun cachedInspection(project: Project, engine: PitchEngine): Analysis? {
-        val key = inspectionKey(project.analysisKey, engine)
+    private fun preciseKey(project: Project, track: String?) = if (track == null) project.analysisKey else "track-$track"
+
+    fun hasInspection(project: Project, engine: PitchEngine, track: String? = null) =
+        analysisFile(project.id, inspectionKey(preciseKey(project, track), engine)).baseFile.isFile
+
+    fun cachedInspection(project: Project, engine: PitchEngine, track: String? = null): Analysis? {
+        val key = inspectionKey(preciseKey(project, track), engine)
         return try { readAnalysis(project.id, key) } catch (_: java.io.IOException) { null }
     }
 
-    fun writeInspection(project: Project, engine: PitchEngine, analysis: Analysis) =
-        writeAnalysis(project.id, inspectionKey(project.analysisKey, engine), analysis)
+    fun writeInspection(project: Project, engine: PitchEngine, analysis: Analysis, track: String? = null) =
+        writeAnalysis(project.id, inspectionKey(preciseKey(project, track), engine), analysis)
+
+    fun effectiveTrackAnalysis(project: Project, track: VocalTrack) =
+        track.analysisEngine?.let { cachedInspection(project, it, track.id) } ?: trackAnalysis(project.id, track.id)
 
     @Synchronized
     fun save(project: Project) = atomic(metadata(project.id)) { it.write(json.encodeToString(project).toByteArray()) }
@@ -104,6 +113,30 @@ class ProjectStore(context: Context) {
         val project = json.decodeFromString<Project>(metadata(id).readFully().decodeToString())
         require(project.version == 1 && project.id == id) { "未対応のプロジェクト形式です" }
         return project
+    }
+
+    fun adoptArchive(id: String): Project {
+        val project = json.decodeFromString<Project>(metadata(id).readFully().decodeToString())
+        require(project.version == 1) { "未対応のプロジェクト形式です" }
+        val safeKey = Regex("[a-zA-Z0-9.-]{1,110}")
+        require(project.source == "original" || project.source in project.stems)
+        require(project.stems.keys.all(safeKey::matches) && project.stems.values.all { safeKey.matches(it.key) })
+        validateArchivedAudio(original(id), project.info)
+        for ((_, stem) in project.stems) {
+            validateArchivedAudio(vocal(id, stem.key), project.info)
+            validateArchivedAudio(backing(id, stem.key), project.info)
+        }
+        val comparison = loadComparison(id)
+        require(comparison.tracks.size <= 12 && comparison.tracks.map(VocalTrack::id).distinct().size == comparison.tracks.size)
+        for (track in comparison.tracks) validateArchivedAudio(trackAudio(id, track.id), track.info)
+        return project.copy(id = id, modified = System.currentTimeMillis()).also(::save)
+    }
+
+    private fun validateArchivedAudio(file: File, info: AudioInfo) {
+        require(info.rate in 8000..192000 && info.channels in 1..2 && info.frames > 0 &&
+            file.isFile && file.length() % (4 * info.channels) == 0L && file.length() / (4 * info.channels) == info.frames) {
+            "バックアップ内の音源とメタデータが一致しません"
+        }
     }
 
     fun recent(): List<Project> = root.listFiles().orEmpty().mapNotNull { runCatching { load(it.name) }.getOrNull() }

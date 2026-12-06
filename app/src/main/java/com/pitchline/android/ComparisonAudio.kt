@@ -10,7 +10,9 @@ class ComparisonReader(
     store: ProjectStore, private val project: Project, comparison: ComparisonProject,
     listen: ComparisonListen, selected: String?,
 ) : PcmSource {
-    private data class Source(val reader: PcmReader, val info: AudioInfo, val gain: Float, val sync: VocalSync)
+    private data class Source(
+        val reader: PcmReader, val info: AudioInfo, val gain: Float, val sync: VocalSync, val tempo: TempoPcm? = null,
+    )
     private val sources = ArrayList<Source>()
 
     init {
@@ -27,8 +29,12 @@ class ComparisonReader(
                     ComparisonListen.TAKE -> track.id == selected
                     ComparisonListen.REFERENCE -> false
                 }
-                if (enabled) sources += Source(PcmReader(store.trackAudio(project.id, track.id), track.info.channels),
-                    track.info, track.gain, track.sync(project.analysisKey))
+                if (enabled) {
+                    val reader = PcmReader(store.trackAudio(project.id, track.id), track.info.channels)
+                    val clock = track.sync(project.analysisKey)
+                    val tempo = if (clock.ratio != 1.0) TempoPcm(reader, track.info, project.info.rate, clock) else null
+                    sources += Source(reader, track.info, track.gain, clock, tempo)
+                }
             }
         } catch (error: Throwable) {
             close()
@@ -39,12 +45,18 @@ class ComparisonReader(
     override fun read(first: Long, frames: Int): FloatArray {
         val channels = 2
         val output = FloatArray(frames * channels)
-        for ((reader, info, gain, sync) in sources) {
+        for ((reader, info, gain, sync, tempo) in sources) {
+            if (gain <= 0f) continue
+            if (tempo != null) {
+                val samples = tempo.read(first, frames)
+                for (i in samples.indices) output[i] += samples[i] * gain
+                continue
+            }
             val start = sync.audioTime(first.toDouble() / project.info.rate) * info.rate
             val step = sync.ratio * info.rate / project.info.rate
             val low = floor(start).toLong().coerceAtLeast(0)
             val high = (floor(start + step * (frames - 1)).toLong() + 2).coerceAtMost(info.frames)
-            if (high <= low || gain <= 0f) continue
+            if (high <= low) continue
             val input = reader.read(low, (high - low).toInt())
             for (frame in 0 until frames) {
                 val index = start + step * frame - low

@@ -38,6 +38,8 @@ enum class ExportSource(val label: String, val listen: Listen, val unedited: Boo
     BACKING("伴奏", Listen.BACKING),
 }
 data class ExportRequest(val source: ExportSource, val format: ExportFormat)
+data class PendingMidi(val projectId: String, val title: String, val choices: List<MidiLine>)
+
 data class Session(
     val recent: List<Project> = emptyList(),
     val editor: EditorState? = null,
@@ -56,10 +58,12 @@ data class Session(
     val selectedTrack: String? = null,
     val focusRegion: PracticeRegion? = null,
     val comparisonSpeed: Float = 1f,
+    val pendingMidi: PendingMidi? = null,
 )
 class MainModel(application: Application) : AndroidViewModel(application) {
     private val app = application
     private val store = ProjectStore(app)
+    private val spectrograms = SpectrogramCache()
     private val renderDirectory = File(app.cacheDir, "render").apply { mkdirs() }
     private val mutable = MutableStateFlow(Session(prefs = Preferences.read(app)))
     val state = mutable.asStateFlow()
@@ -84,7 +88,21 @@ class MainModel(application: Application) : AndroidViewModel(application) {
                     is SeparationStatus.Finished -> {
                         var resultMessage = status.message
                         val current = state.value.editor
-                        if (status.id != null && (status.openResult || current?.project?.id == status.id)) {
+                        if (status.inspection != null && current != null && current.project.id == status.id) {
+                            val updated = runCatching { withContext(Dispatchers.IO) {
+                                val project = current.project
+                                if (status.trackId == null) {
+                                    current.copy(inspection = store.cachedInspection(project, status.inspection))
+                                } else {
+                                    val comparison = store.loadComparison(project.id)
+                                    val track = comparison.tracks.first { it.id == status.trackId }
+                                    current.copy(comparison = comparison, trackAnalyses = current.trackAnalyses +
+                                        (track.id to store.effectiveTrackAnalysis(project, track)))
+                                }
+                            } }
+                            updated.onSuccess { editor -> mutable.update { it.copy(editor = editor) } }
+                                .onFailure { resultMessage = "解析結果を開けません: ${it.message.orEmpty()}" }
+                        } else if (status.id != null && (status.openResult || current?.project?.id == status.id)) {
                             val updated = runCatching { withContext(Dispatchers.IO) {
                                 val project = store.load(status.id)
                                 loadEditor(project)
@@ -160,26 +178,93 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun open(id: String) {
+    fun open(id: String) = openProject(id, null, false)
+
+    fun openComparisonTrack(id: String, track: String?) = openProject(id, track, true)
+
+    private fun openProject(id: String, track: String?, comparison: Boolean) {
+        if (locked()) return
         stopPlayback()
         work("プロジェクトを開いています", false) {
             saveJob?.join()
-            val project = store.load(id)
+            val project = store.load(id).copy(modified = System.currentTimeMillis())
             val editor = loadEditor(project)
-            withContext(Dispatchers.Main) { setEditor(editor) }
+            store.save(project)
+            withContext(Dispatchers.Main) {
+                setEditor(editor)
+                if (comparison) mutable.update {
+                    it.copy(studioMode = StudioMode.COMPARISON, selectedTrack = track,
+                        comparisonListen = if (track == null) ComparisonListen.REFERENCE else ComparisonListen.TAKE)
+                }
+            }
         }
+    }
+
+    suspend fun libraryTracks(projects: List<Project>, references: Boolean): List<LibraryTrack> = withContext(Dispatchers.IO) {
+        val roles = if (references) setOf(TrackRole.REFERENCE, TrackRole.MIDI)
+            else setOf(TrackRole.TAKE, TrackRole.PAST_TAKE, TrackRole.EDITED)
+        buildList {
+            for (project in projects) {
+                currentCoroutineContext().ensureActive()
+                if (references && project.activeStems != null) add(LibraryTrack(project, null))
+                val comparison = try { store.loadComparison(project.id) } catch (_: Exception) { continue }
+                comparison.tracks.filter { it.role in roles }.forEach { add(LibraryTrack(project, it)) }
+            }
+        }.sortedByDescending { it.track?.added ?: it.project.modified }
     }
 
     private fun loadEditor(project: Project): EditorState {
         val comparison = store.loadComparison(project.id)
         val tracks = comparison.tracks.mapNotNull { track ->
             try {
-                track.id to store.trackAnalysis(project.id, track.id)
+                track.id to store.effectiveTrackAnalysis(project, track)
             } catch (_: java.io.FileNotFoundException) {
                 null
             }
         }.toMap()
         return EditorState(project, store.readAnalysis(project), comparison = comparison, trackAnalyses = tracks)
+    }
+
+    fun backupProject(uri: Uri) {
+        val editor = state.value.editor ?: return
+        if (locked()) return
+        finishGesture()
+        stopPlayback()
+        work("バックアップを保存中") {
+            saveJob?.join()
+            var complete = false
+            try {
+                val output = app.contentResolver.openOutputStream(uri, "wt") ?: error("保存先を開けません")
+                output.use { writeProjectArchive(store.directory(editor.project.id), it) { value -> progress("バックアップを保存中", value) } }
+                complete = true
+                message("バックアップを保存しました")
+            } finally {
+                if (!complete) runCatching { DocumentsContract.deleteDocument(app.contentResolver, uri) }
+            }
+        }
+    }
+
+    fun restoreProject(uri: Uri) {
+        if (locked()) return
+        finishGesture()
+        stopPlayback()
+        val id = store.newId()
+        work("バックアップを復元中") {
+            var complete = false
+            try {
+                val staging = store.directory(id)
+                check(staging.mkdirs())
+                val input = app.contentResolver.openInputStream(uri) ?: error("バックアップを開けません")
+                input.use { extractProjectArchive(it, staging) }
+                val editor = loadEditor(store.adoptArchive(id))
+                currentCoroutineContext().ensureActive()
+                complete = true
+                withContext(Dispatchers.Main) { setEditor(editor) }
+                message("バックアップを別のプロジェクトとして復元しました")
+            } finally {
+                if (!complete) store.deleteProject(id)
+            }
+        }
     }
 
     fun pause() = stopPlayback()
@@ -430,6 +515,35 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         if (playing) play()
     }
 
+    suspend fun spectrogram(
+        editor: EditorState, tile: SpectrogramTile, comparison: Boolean, track: VocalTrack?,
+    ): SpectrogramFrame = withContext(Dispatchers.IO) {
+        val project = editor.project
+        val lanes = buildList {
+            if (!comparison || editor.comparison.baseVisible) {
+                add(spectrograms.get(store.vocal(project), project.info, tile, VocalSync(), 0xff7ad7c3.toInt()))
+            }
+            if (comparison && track != null && track.visible) {
+                add(spectrograms.get(store.trackAudio(project.id, track.id), track.info, tile,
+                    track.sync(project.analysisKey), track.color))
+            }
+        }
+        SpectrogramFrame(tile, lanes)
+    }
+
+    suspend fun phrase(
+        editor: EditorState, track: VocalTrack?, from: Double, to: Double,
+    ): PhraseReport? = withContext(Dispatchers.IO) {
+        val project = editor.project
+        if (track == null) {
+            analyzePhrase(store.vocal(project), project.info, editor.inspection ?: editor.analysis, from, to)
+        } else {
+            val analysis = editor.trackAnalyses[track.id] ?: return@withContext null
+            val sync = track.sync(project.analysisKey)
+            analyzePhrase(store.trackAudio(project.id, track.id), track.info, analysis, sync.audioTime(from), sync.audioTime(to))
+        }
+    }
+
     suspend fun spectrum(editor: EditorState, track: VocalTrack?, masterTime: Double): VoiceSpectrum? =
         withContext(Dispatchers.IO) {
             val project = editor.project
@@ -442,27 +556,100 @@ class MainModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-    fun inspect(engine: PitchEngine) {
-        val editor = state.value.editor ?: return
-        if (locked()) return
-        if (editor.analysis.engine == engine && editor.analysis.rawF0 != null) {
-            mutable.update { it.copy(editor = editor.copy(inspection = null)) }
-            return
-        }
-        stopPlayback()
-        val project = editor.project
-        work("音程を再解析中") {
-            val result = store.cachedInspection(project, engine) ?: Processing.analyze(store.vocal(project), project.info, engine) {
-                progress("音程を再解析中", it)
-            }.also {
-                currentCoroutineContext().ensureActive()
-                store.writeInspection(project, engine, it)
-            }
-            mutable.update { it.copy(editor = editor.copy(inspection = result)) }
+    fun hasRmvpe() = RmvpeModel.downloaded(app)
+
+    fun canInspectRmvpe(track: String? = null): Boolean = hasRmvpe() || state.value.editor?.let {
+        store.hasInspection(it.project, PitchEngine.RMVPE, track)
+    } == true
+
+    fun deleteRmvpe() {
+        if (!locked()) {
+            RmvpeModel.delete(app)
+            message("AI解析モデルを削除しました")
         }
     }
 
-    fun addTrack(uri: Uri, role: TrackRole, title: String? = null) {
+    fun inspect(engine: PitchEngine, track: String? = null) {
+        val editor = state.value.editor ?: return
+        if (locked()) return
+        if (track == null && editor.analysis.engine == engine && editor.analysis.rawF0 != null) {
+            mutable.update { it.copy(editor = editor.copy(inspection = null)) }
+            return
+        }
+        if (track != null && editor.trackAnalyses[track]?.engine == engine) return
+        finishGesture()
+        stopPlayback()
+        launchSeparation("音程解析の準備中") { SeparationService.inspect(app, editor.project.id, engine, track) }
+    }
+
+    suspend fun growth(editor: EditorState): GrowthReport = withContext(Dispatchers.IO) {
+        val project = editor.project
+        val comparison = editor.comparison
+        val source = comparison.growthReferenceSource?.takeIf { it == "original" || it in project.stems } ?: project.source
+        val referenceProject = project.copy(source = source)
+        val reference = if (source == project.source) editor.analysis else store.readAnalysis(referenceProject)
+        val key = referenceProject.analysisKey
+        val melody = comparison.tracks.firstOrNull { it.id == comparison.correctMelodyId && it.role == TrackRole.MIDI }
+        val score = melody?.let { track ->
+            editor.trackAnalyses[track.id]?.let { ScoreMelody(it, track.info, track.sync(key)) }
+        }
+        val takes = comparison.tracks.filter { it.role in setOf(TrackRole.TAKE, TrackRole.PAST_TAKE, TrackRole.EDITED) }
+        val rows = takes.mapNotNull { track ->
+            val analysis = editor.trackAnalyses[track.id] ?: return@mapNotNull null
+            val original = java.time.Instant.ofEpochMilli(track.added).atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+            val values = growthValues(reference, project.info, analysis, track, track.sync(key),
+                store.trackAudio(project.id, track.id), score)
+            GrowthRow(track, analysis.engine, track.details.recordedOn.ifBlank { original.toString() }, values)
+        }.sortedBy(GrowthRow::date)
+        GrowthReport(if (source == "original") "原曲" else SeparationMode.entries.firstOrNull { it.key == source }?.label ?: source, rows)
+    }
+
+    fun requestMidi(uri: Uri) {
+        val editor = state.value.editor ?: return
+        if (locked()) return
+        val projectId = editor.project.id
+        stopPlayback()
+        work("MIDIを読み込み中") {
+            val input = app.contentResolver.openInputStream(uri) ?: error("MIDIを開けません")
+            val choices = input.use(::readMidi)
+            currentCoroutineContext().ensureActive()
+            mutable.update { it.copy(pendingMidi = PendingMidi(projectId, audioName(uri), choices)) }
+        }
+    }
+
+    fun closeMidi() = mutable.update { it.copy(pendingMidi = null) }
+
+    fun addMidi(pending: PendingMidi, line: MidiLine) {
+        if (locked() || state.value.editor?.project?.id != pending.projectId) return
+        closeMidi()
+        addComparisonTrack(TrackRole.MIDI) { file ->
+            val (info, pitch) = renderMidi(line, file) { progress("MIDIメロディーを生成中", it) }
+            PreparedTrack("${pending.title} · T${line.track + 1} Ch${line.channel + 1}", info, pitch)
+        }
+    }
+
+    fun addTrack(uri: Uri, role: TrackRole, title: String? = null, details: TakeDetails = TakeDetails()) {
+        if (role == TrackRole.MIDI) { requestMidi(uri); return }
+        addComparisonTrack(role, details) { file ->
+            val name = title ?: audioName(uri)
+            val info = AudioImport.decode(app, uri, file) { progress("トラックを読み込み中", it) }
+            val vocal = role != TrackRole.BACKING
+            val analysis = Processing.analyze(file, info, detectPitch = vocal) {
+                progress(if (vocal) "トラックの音程を解析中" else "伴奏の波形を解析中", it)
+            }
+            PreparedTrack(name, info, analysis)
+        }
+    }
+
+    private fun audioName(uri: Uri): String =
+        app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "音声"
+
+    private data class PreparedTrack(val name: String, val info: AudioInfo, val analysis: Analysis)
+
+    private fun addComparisonTrack(
+        role: TrackRole, details: TakeDetails = TakeDetails(), prepare: suspend (File) -> PreparedTrack,
+    ) {
         val editor = state.value.editor ?: return
         if (locked()) return
         if (editor.comparison.tracks.size >= 12) {
@@ -476,23 +663,16 @@ class MainModel(application: Application) : AndroidViewModel(application) {
             saveJob?.join()
             var complete = false
             try {
-                val file = store.trackAudio(project.id, trackId)
-                val name = title ?: app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                    ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "音声"
-                val info = AudioImport.decode(app, uri, file) { progress("トラックを読み込み中", it) }
+                val (name, info, analysis) = prepare(store.trackAudio(project.id, trackId))
                 val count = editor.trackAnalyses.values.sumOf { it.f0.size.toLong() }
-                require(count + info.seconds / 0.012 <= 3_000_000) { "プロジェクトの解析データ上限を超えています" }
-                val vocal = role != TrackRole.BACKING
-                val analysis = Processing.analyze(file, info, detectPitch = vocal) {
-                    progress(if (vocal) "トラックの音程を解析中" else "伴奏の波形を解析中", it)
-                }
+                require(count + analysis.f0.size <= 3_000_000) { "プロジェクトの解析データ上限を超えています" }
                 store.writeTrackAnalysis(project.id, trackId, analysis)
-                val sync = if (!vocal) null else alignVocals(editor.analysis, project.info, analysis, info) {
-                    progress("ボーカルを同期中", it)
+                val sync = if (role == TrackRole.BACKING) null else alignVocals(editor.analysis, project.info, analysis, info) {
+                    progress("トラックを同期中", it)
                 }
                 val color = comparisonColors[editor.comparison.tracks.size % comparisonColors.size]
                 val track = VocalTrack(trackId, name, role, info, color,
-                    syncBySource = if (sync == null) emptyMap() else mapOf(project.analysisKey to sync))
+                    syncBySource = if (sync == null) emptyMap() else mapOf(project.analysisKey to sync), details = details)
                 val comparison = editor.comparison.copy(tracks = editor.comparison.tracks + track)
                 currentCoroutineContext().ensureActive()
                 store.saveComparison(project.id, comparison)
@@ -514,7 +694,9 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         work("トラックを削除中", false) {
             saveJob?.join()
             playingJob?.join()
-            val comparison = editor.comparison.copy(tracks = editor.comparison.tracks.filterNot { it.id == id })
+            val comparison = editor.comparison.copy(tracks = editor.comparison.tracks.filterNot { it.id == id },
+                correctMelodyId = editor.comparison.correctMelodyId.takeUnless { it == id },
+                baselineTakeId = editor.comparison.baselineTakeId.takeUnless { it == id })
             store.saveComparison(editor.project.id, comparison)
             store.deleteTrack(editor.project.id, id)
             mutable.update {
@@ -649,15 +831,15 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         launchSeparation { SeparationService.start(app, mode, if (modelOnly) null else editor?.project?.id) }
     }
 
-    private fun launchSeparation(start: suspend () -> Unit) {
+    private fun launchSeparation(label: String = "分離の準備中", start: suspend () -> Unit) {
         worker = viewModelScope.launch {
-            mutable.update { it.copy(work = WorkStatus("分離の準備中", 0, false)) }
+            mutable.update { it.copy(work = WorkStatus(label, 0, false)) }
             try {
                 saveJob?.join()
                 playingJob?.join()
                 start()
             } catch (error: Exception) {
-                message(error.message ?: "分離を開始できません")
+                message(error.message ?: "音源処理を開始できません")
             } finally {
                 mutable.update { it.copy(work = null) }
             }

@@ -49,18 +49,23 @@ import kotlin.math.roundToInt
 val referenceColor = Color(0xFF7AD7C3)
 
 @Composable
-fun AnalysisBar(editor: EditorState, model: MainModel, enabled: Boolean) {
+fun AnalysisBar(editor: EditorState, model: MainModel, enabled: Boolean, selection: IntRange?) {
     val analysis = editor.inspection ?: editor.analysis
     val rate = editor.project.info.rate
     val summary by produceState<PitchSummary?>(null, analysis, rate) {
         value = withContext(Dispatchers.Default) { summarizePitch(analysis, rate) }
     }
     var show by remember { mutableStateOf(false) }
+    var confirmModel by remember { mutableStateOf(false) }
     var spectrumTime by remember { mutableStateOf<Double?>(null) }
+    var phrase by remember { mutableStateOf<MarkedPhrase?>(null) }
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {
             MenuField("F0", analysis.engine.label, PitchEngine.entries, PitchEngine::label) {
-                if (enabled) model.inspect(it)
+                if (enabled) {
+                    if (it == PitchEngine.RMVPE && !model.canInspectRmvpe()) confirmModel = true
+                    else model.inspect(it)
+                }
             }
         }
         TextButton(onClick = { show = true }, enabled = summary != null) {
@@ -68,10 +73,20 @@ fun AnalysisBar(editor: EditorState, model: MainModel, enabled: Boolean) {
                 ?: "有声区間なし")
         }
     }
-    TextButton(onClick = { spectrumTime = model.position.value.toDouble() / rate }, enabled = enabled) {
-        Text("再生位置の音響特徴")
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        TextButton(onClick = { spectrumTime = model.position.value.toDouble() / rate }, enabled = enabled) {
+            Text("再生位置の音響特徴")
+        }
+        TextButton(onClick = { phrase = focusedPhrase(editor, model.position.value, selection) }, enabled = enabled) {
+            Text("フレーズ分析")
+        }
     }
+    phrase?.let { bounds -> PhraseDialog(editor, null, bounds, model) { phrase = null } }
     spectrumTime?.let { time -> SpectrumDialog(editor, null, time, model) { spectrumTime = null } }
+    if (confirmModel) RmvpeConfirmation({ confirmModel = false }) {
+        confirmModel = false
+        model.inspect(PitchEngine.RMVPE)
+    }
     val stats = summary
     if (show && stats != null) {
         AlertDialog(onDismissRequest = { show = false }, title = { Text("F0 推定結果") },
@@ -82,7 +97,8 @@ fun AnalysisBar(editor: EditorState, model: MainModel, enabled: Boolean) {
                     Text("推定最高音  ${formatPitch(stats.highest)}")
                     Text("実用音域（5–95%）  ${formatPitch(stats.practicalLow)} – ${formatPitch(stats.practicalHigh)}")
                     Text("有声  ${timeLabel(stats.voicedSeconds, true)}")
-                    Text("周期性の中央値  ${(stats.medianConfidence * 100).roundToInt()}%")
+                    val confidenceLabel = if (analysis.engine == PitchEngine.RMVPE) "AIの有声スコア" else "周期性"
+                    Text("$confidenceLabel の中央値  ${(stats.medianConfidence * 100).roundToInt()}%")
                     Text("分離・残響・ピッチ補正は推定結果に影響します。")
                 }
             }, confirmButton = { TextButton({ show = false }) { Text("閉じる") } })
@@ -100,10 +116,16 @@ fun ComparisonBar(
     var add by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf("") }
     var findings by remember { mutableStateOf(false) }
+    var growth by remember { mutableStateOf(false) }
     var spectrumTime by remember { mutableStateOf<Double?>(null) }
+    var phrase by remember { mutableStateOf<MarkedPhrase?>(null) }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         TextButton(onClick = { add = true }, enabled = enabled, modifier = Modifier.testTag("add-vocal-track")) { Text("＋ 音源") }
+        TextButton(onClick = { growth = true }, enabled = enabled, modifier = Modifier.testTag("open-growth")) { Text("成長記録") }
+        TextButton(onClick = { phrase = focusedPhrase(editor, model.position.value, session.loopRange) }, enabled = enabled) {
+            Text("フレーズ")
+        }
         FilterChip(false, { settings = "base" }, label = { Text("A  基準") }, enabled = enabled,
             leadingIcon = { ColorDot(referenceColor) })
         comparison.tracks.forEach { track ->
@@ -118,7 +140,7 @@ fun ComparisonBar(
                 val estimate = sync.confidence?.let { "${if (it < 0.42f) "低信頼 " else ""}${(it * 100).roundToInt()}%" }
                 Text(estimate?.let { "同期  $it" } ?: "トラック設定")
             }
-            if (selected.role != TrackRole.BACKING) {
+            if (selected.role != TrackRole.BACKING && selected.role != TrackRole.MIDI) {
                 TextButton(onClick = { spectrumTime = model.position.value.toDouble() / editor.project.info.rate }, enabled = enabled) {
                     Text("音響比較")
                 }
@@ -128,6 +150,8 @@ fun ComparisonBar(
             }
         }
     }
+    phrase?.let { bounds -> PhraseDialog(editor, selected, bounds, model, train) { phrase = null } }
+    if (growth) GrowthDialog(editor, model) { growth = false }
     if (add) AlertDialog(onDismissRequest = { add = false }, title = { Text("音源を追加") },
         text = {
             Column {
@@ -146,6 +170,29 @@ fun ComparisonBar(
     if (findings && selected != null) {
         FindingsDialog(editor, selected, model, train) { findings = false }
     }
+}
+
+@Composable
+fun MidiImportDialog(pending: PendingMidi, enabled: Boolean, close: () -> Unit, import: (MidiLine) -> Unit) {
+    AlertDialog(onDismissRequest = close, title = { Text("MIDIメロディーを選択") },
+        text = {
+            Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState())) {
+                Text(pending.title)
+                pending.choices.forEach { line ->
+                    TextButton(onClick = { import(line) }, enabled = enabled) {
+                        Text(line.label + if (line.polyphonic) " · 重なりを単音化" else "")
+                    }
+                }
+            }
+        }, confirmButton = { TextButton(close) { Text("キャンセル") } })
+}
+
+@Composable
+private fun RmvpeConfirmation(close: () -> Unit, start: () -> Unit) {
+    AlertDialog(onDismissRequest = close, title = { Text("AI音程解析モデル") },
+        text = { Text("約186 MBのモデルを取得してSHA-256を検証します。取得後の解析は端末内で実行します。") },
+        confirmButton = { TextButton(start) { Text("取得して解析") } },
+        dismissButton = { TextButton(close) { Text("キャンセル") } })
 }
 
 @Composable
@@ -185,6 +232,8 @@ private fun TrackSettings(
     var anchorTake by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf(false) }
+    var editDetails by remember { mutableStateOf(false) }
+    var confirmModel by remember { mutableStateOf(false) }
     fun saveSync(value: VocalSync) = model.updateTrack(track.id) { it.copy(syncBySource = it.syncBySource + (key to value)) }
     AlertDialog(onDismissRequest = close, title = { Text(track.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         text = {
@@ -204,6 +253,23 @@ private fun TrackSettings(
                 Slider(gain, { gain = it }, enabled = enabled, valueRange = 0f..1.5f, onValueChangeFinished = {
                     model.updateTrack(track.id) { it.copy(gain = gain) }
                 })
+                if (track.role in setOf(TrackRole.TAKE, TrackRole.PAST_TAKE, TrackRole.EDITED)) {
+                    TextButton(onClick = { editDetails = true }, enabled = enabled) { Text("テイクの記録条件") }
+                }
+                if (track.role == TrackRole.MIDI) {
+                    SettingSwitch("正解メロディーとして使用", editor.comparison.correctMelodyId == track.id) { confirmed ->
+                        model.updateComparison { it.copy(correctMelodyId = if (confirmed) track.id else null) }
+                    }
+                }
+                if (track.role != TrackRole.BACKING && track.role != TrackRole.MIDI) {
+                    val engine = editor.trackAnalyses[track.id]?.engine ?: PitchEngine.PRECISE
+                    MenuField("録音のF0", engine.label, PitchEngine.entries, PitchEngine::label) { selected ->
+                        if (enabled && selected != engine) {
+                            if (selected == PitchEngine.RMVPE && !model.canInspectRmvpe(track.id)) confirmModel = true
+                            else { close(); model.inspect(selected, track.id) }
+                        }
+                    }
+                }
                 HorizontalDivider()
                 if (track.role != TrackRole.BACKING) {
                     TextButton(onClick = { model.syncTrack(track.id); close() }, enabled = enabled) { Text("自動同期") }
@@ -259,6 +325,14 @@ private fun TrackSettings(
                 TextButton(enabled = enabled, onClick = { removing = true }) { Text("トラックを削除") }
             }
         }, confirmButton = { TextButton(close) { Text("閉じる") } })
+    if (confirmModel) RmvpeConfirmation({ confirmModel = false }) {
+        close()
+        model.inspect(PitchEngine.RMVPE, track.id)
+    }
+    if (editDetails) TakeDetailsDialog(track, { editDetails = false }) { details ->
+        model.updateTrack(track.id) { it.copy(details = details) }
+        editDetails = false
+    }
     if (removing) AlertDialog(onDismissRequest = { removing = false }, title = { Text("このトラックを削除しますか？") },
         text = { Text("このプロジェクト内の音源コピーと比較設定を削除します。") },
         confirmButton = { TextButton({ model.removeTrack(track.id); close() }) { Text("削除") } },
@@ -351,9 +425,11 @@ private fun SpectrumDialog(editor: EditorState, track: VocalTrack?, time: Double
                         data.centroidHz?.let { Text("スペクトル重心  ${it.roundToInt()} Hz") }
                         data.harmonics.getOrNull(1)?.let { Text("H1−H2  ${"%.1f".format(-it)} dB") }
                         data.slopeDbOctave?.let { Text("倍音の傾斜  ${"%.1f".format(it)} dB/oct") }
+                        data.hnrDb?.let { Text("HNR 推定  ${"%.1f".format(it)} dB") }
+                        data.cppDb?.let { Text("CPP 推定  ${"%.1f".format(it)} dB") }
                         val formants = data.estimatedFormants
                         Text(if (formants.isEmpty()) "F1–F3  推定を保留" else formants.mapIndexed { i, f -> "F${i + 1} ≈ $f Hz" }.joinToString("  "))
-                        data.vibrato?.let { Text("ビブラート推定  ${"%.1f".format(it.rateHz)} Hz  ±${it.depthCents.roundToInt()} cent") }
+                        data.vibrato?.let { Text("ビブラート推定  ${"%.1f".format(it.rateHz)} Hz  ±${it.depthCents.roundToInt()} cent  ·  周期の規則性 ${(it.regularity * 100).roundToInt()}%") }
                     }
                     Text("同じ母音の持続部を選ぶと比較できます。分離・録音機器・ミックスの影響を含みます。",
                         style = MaterialTheme.typography.bodySmall)

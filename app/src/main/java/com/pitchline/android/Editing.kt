@@ -76,7 +76,7 @@ enum class ScaleMode(val label: String, val intervals: Set<Int>) {
 }
 
 enum class PitchEngine(val label: String) {
-    LEGACY("従来 YIN"), FAST("高速 YIN"), PRECISE("高精度 YIN・Viterbi"),
+    LEGACY("従来 YIN"), FAST("高速 YIN"), PRECISE("高精度 YIN・Viterbi"), RMVPE("AI・RMVPE β"),
 }
 
 data class Analysis(
@@ -113,11 +113,18 @@ fun segment(analysis: Analysis): List<Note> {
             continue
         }
         var end = start + 1
-        while (end < pitch.size && pitch[end] > 0f) {
+        while (end < pitch.size) {
+            if (pitch[end] <= 0f) {
+                val next = (end + 1..minOf(end + 2, pitch.lastIndex)).firstOrNull { pitch[it] > 0f }
+                if (next == null || end < start + 3 || abs(voiced[next] - voiced[end - 1]) > 0.42f ||
+                    next == pitch.lastIndex || pitch[next + 1] <= 0f || abs(voiced[next + 1] - voiced[next]) > 0.45f) break
+                end = next + 1
+                continue
+            }
             if (end >= start + 5 && end + 2 < pitch.size && pitch[end + 1] > 0f && pitch[end + 2] > 0f) {
                 val before = (voiced[end - 3] + voiced[end - 2] + voiced[end - 1]) / 3
                 val after = (voiced[end] + voiced[end + 1] + voiced[end + 2]) / 3
-                if (abs(after - before) >= 1.2f && abs(voiced[end] - voiced[end - 1]) >= 0.48f) break
+                if (before.isFinite() && abs(after - before) >= 1.2f && abs(voiced[end] - voiced[end - 1]) >= 0.48f) break
             }
             end++
         }
@@ -250,7 +257,7 @@ fun stabilizePitch(f0: FloatArray, confidence: FloatArray) {
     }
 }
 
-data class VibratoEstimate(val rateHz: Float, val depthCents: Float)
+data class VibratoEstimate(val rateHz: Float, val depthCents: Float, val regularity: Float = 0f)
 
 fun estimateVibrato(note: Note, analysis: Analysis, sampleRate: Int): VibratoEstimate? {
     val step = analysis.hop.toDouble() / sampleRate
@@ -292,5 +299,5 @@ fun estimateVibrato(note: Note, analysis: Analysis, sampleRate: Int): VibratoEst
     val lag = (first..last).firstOrNull { scores[it] > 0.63 && scores[it] >= scores[it - 1] && scores[it] >= scores[it + 1] } ?: return null
     val shape = scores[lag - 1] - 2 * scores[lag] + scores[lag + 1]
     val correction = if (shape < -1e-6) 0.5 * (scores[lag - 1] - scores[lag + 1]) / shape else 0.0
-    return VibratoEstimate((1 / ((lag + correction) * step)).toFloat(), depth.toFloat())
+    return VibratoEstimate((1 / ((lag + correction) * step)).toFloat(), depth.toFloat(), scores[lag].toFloat().coerceIn(0f, 1f))
 }

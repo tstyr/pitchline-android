@@ -30,9 +30,15 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -64,6 +70,7 @@ fun rememberRollViewport(project: Project): MutableState<Viewport?> = rememberSa
 
 enum class StudioGraph(val label: String, val axis: String) {
     PITCH("ピッチ", "音高"), ERROR("セント偏差", "cent"), WAVE("波形", "振幅"), LEVEL("音量", "dBFS"),
+    SPECTROGRAM("スペクトログラム", "Hz"),
 }
 
 @Composable
@@ -122,8 +129,32 @@ fun PianoRoll(
         return Viewport(initial.coerceAtMost((duration - span).coerceAtLeast(0f)), (center + 3).coerceAtMost(105f), 1f, row)
     }
 
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    val keyWidth = with(LocalDensity.current) { keyboard.toPx() }
+    val visiblePixels = (canvasSize.width - keyWidth).coerceAtLeast(1f)
+    val visibleSpan = viewport?.let { visiblePixels / it.pixelsPerSecond } ?: minOf(5f, maxOf(duration, 1.5f))
+    val visibleStart = viewport?.left ?: defaultViewport(visibleSpan, 1f).left
+    val tileStep = (visibleSpan / 8).coerceAtLeast(0.04f)
+    val tile = SpectrogramTile(floor(visibleStart / tileStep).toDouble() * tileStep,
+        visibleSpan.toDouble() + tileStep, visiblePixels.toInt().coerceIn(100, 420))
+    val chosenClock = chosen?.sync(project.analysisKey)
+    val spectrum by produceState<SpectrogramFrame?>(null, graph, project.id, project.analysisKey, tile,
+        comparison, editor.comparison.baseVisible, chosen?.id, chosen?.visible, chosen?.color, chosenClock) {
+        value = if (graph == StudioGraph.SPECTROGRAM && canvasSize.width > 0) {
+            delay(110)
+            try {
+                model.spectrogram(editor, tile, comparison, chosen)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: java.io.IOException) {
+                SpectrogramFrame(tile, emptyList())
+            }
+        } else null
+    }
+
     Canvas(modifier
-        .semantics { contentDescription = "ピアノロール、${notes.size} 音" }
+        .onSizeChanged { canvasSize = it }
+        .semantics { contentDescription = if (graph == StudioGraph.SPECTROGRAM) "時間軸スペクトログラム" else "ピアノロール、${notes.size} 音" }
         .pointerInput(project.id, project.analysisKey, tool, snap, wave, compact, enabled, editable, graph) {
             if (!enabled) return@pointerInput
             val key = keyboard.toPx()
@@ -311,6 +342,32 @@ fun PianoRoll(
                     drawLine(Color(0xFF607471), Offset(xx, baseline - amplitude), Offset(xx, baseline + amplitude), 1.dp.toPx())
                 }
             }
+            if (graph == StudioGraph.SPECTROGRAM) {
+                val rendered = spectrum?.takeIf { it.tile == tile }
+                if (rendered == null || rendered.lanes.isEmpty()) {
+                    label(if (rendered == null) "解析中…" else "表示できる音源がありません",
+                        key + 10.dp.toPx(), ruler + 28.dp.toPx(), 0xFFCBCDD2.toInt(), 12.dp.toPx())
+                } else {
+                    val laneHeight = (size.height - ruler) / rendered.lanes.size
+                    val left = x(rendered.tile.origin.toFloat())
+                    val rightEdge = x((rendered.tile.origin + rendered.tile.duration).toFloat())
+                    clipRect(top = ruler) {
+                        rendered.lanes.forEachIndexed { index, lane ->
+                            val top = ruler + laneHeight * index
+                            drawImage(lane.bitmap, dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
+                                dstSize = IntSize((rightEdge - left).roundToInt().coerceAtLeast(1), laneHeight.roundToInt().coerceAtLeast(1)))
+                            drawLine(Color(lane.color), Offset(key, top), Offset(size.width, top), 2.dp.toPx())
+                            for (hz in listOf(125, 500, 2000, 8000)) {
+                                val y = top + laneHeight * (1f - spectrogramBandPosition(hz.toFloat()))
+                                drawLine(Color(0x406B707B), Offset(key, y), Offset(size.width, y))
+                                label(if (hz >= 1000) "${hz / 1000}k" else "$hz",
+                                    key + 4.dp.toPx(), (y + 10.dp.toPx()).coerceAtMost(top + laneHeight - 2.dp.toPx()),
+                                    0xFFF4F5F6.toInt(), 9.dp.toPx())
+                            }
+                        }
+                    }
+                }
+            }
             for (i in firstTick..lastTick) {
                 val seconds = i * tick
                 val xx = x(seconds)
@@ -417,6 +474,7 @@ fun PianoRoll(
                             }, ::ordinate)
                         }
                     }
+                    StudioGraph.SPECTROGRAM -> Unit
                     StudioGraph.WAVE, StudioGraph.LEVEL -> {
                         val height = (size.height - ruler) * 0.9f
                         val bottom = size.height - (size.height - ruler) * 0.05f
