@@ -75,8 +75,11 @@ fun parseKaraokeOcr(text: String): KaraokeOcrDraft {
     return KaraokeOcrDraft(service, song, mode, date, total?.removeSuffix("%"), metrics, normalized.take(3000))
 }
 
+fun hasKaraokeOcrSupport(context: Context): Boolean =
+    GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context) == ConnectionResult.SUCCESS
+
 suspend fun readKaraokeImage(context: Context, uri: Uri, status: (String) -> Unit): KaraokeOcrDraft {
-    require(GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context) == ConnectionResult.SUCCESS) {
+    require(hasKaraokeOcrSupport(context)) {
         "画像OCRにはGoogle Play開発者サービスが必要です。採点項目は手動でも入力できます。"
     }
     val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())

@@ -10,7 +10,6 @@ task_variant="${variant^}"
 adb install -r "app/build/outputs/apk/$variant/app-$variant.apk"
 # ModelStore.prepare runs in the target app, exercising download and SHA-256
 # verification without run-as or debuggable privileges.
+# Keep runtime measurements in the workflow log even when an instrumentation assertion fails.
+trap 'adb logcat -d -s PitchlineBenchmark:I "*:S" || true' EXIT
 ./gradlew --no-daemon -PpitchlineEmulator -PpitchlineTestBuildType="$variant" ":app:connected${task_variant}AndroidTest"
-
-# Keep hardware and runtime measurements in the workflow log.
-adb logcat -d -s PitchlineBenchmark:I "*:S"

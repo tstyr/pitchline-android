@@ -8,8 +8,6 @@ import android.graphics.Typeface
 import android.net.Uri
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.google.android.gms.common.ConnectionResult
-import com.google.android.gms.common.GoogleApiAvailability
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -19,10 +17,10 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class KaraokeOcrDeviceTest {
-    @Test fun readsJapaneseScoreImageOrReportsUnavailableGoogleServices() = runBlocking {
+    @Test fun readsJapaneseScoreImageOrReportsUnavailableGoogleServices() = runBlocking<Unit> {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val image = File(context.cacheDir, "ocr-score-fixture.png")
-        val ready = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context) == ConnectionResult.SUCCESS
+        val ready = hasKaraokeOcrSupport(context)
         try {
             if (!ready) {
                 val result = runCatching { readKaraokeImage(context, Uri.fromFile(image)) {} }
