@@ -7,6 +7,8 @@ import kotlinx.serialization.json.Json
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.UUID
 
 @Serializable
@@ -150,38 +152,65 @@ class ProjectStore(context: Context) {
         .sortedByDescending { it.modified }
 
     fun writeAnalysis(id: String, key: String, analysis: Analysis) = atomic(analysisFile(id, key)) { stream ->
-        val out = DataOutputStream(stream.buffered())
-        out.writeInt(0x50495431)
-        out.writeInt(analysis.hop)
-        out.writeFloat(analysis.bpm)
-        out.writeInt(analysis.f0.size)
-        for (i in analysis.f0.indices) {
-            out.writeFloat(analysis.f0[i])
-            out.writeFloat(analysis.confidence[i])
-        }
-        out.writeInt(analysis.waveform.size)
-        analysis.waveform.forEach(out::writeFloat)
-        val raw = analysis.rawF0
-        val rawConfidence = analysis.rawConfidence
-        val rms = analysis.rms
-        // Keep the complete legacy prefix readable by older APKs and leave the edit history format intact.
-        if (raw != null && rawConfidence != null && rms != null) {
-            out.writeInt(0x50495432)
-            out.writeUTF(analysis.engine.name)
-            for (i in raw.indices) {
-                out.writeFloat(raw[i])
-                out.writeFloat(rawConfidence[i])
-                out.writeFloat(rms[i])
-            }
-        }
-        out.flush()
+        writePitchAnalysis(stream, analysis)
     }
 
     fun readAnalysis(project: Project): Analysis = readAnalysis(project.id, project.analysisKey)
 
-    private fun readAnalysis(id: String, key: String): Analysis = DataInputStream(
-        analysisFile(id, key).openRead().buffered()
-    ).use { input ->
+    private fun readAnalysis(id: String, key: String): Analysis = readPitchAnalysis(analysisFile(id, key).openRead())
+
+    fun deleteStem(id: String, key: String) {
+        vocal(id, key).delete()
+        backing(id, key).delete()
+        analysisFile(id, key).delete()
+        PitchEngine.entries.forEach { analysisFile(id, inspectionKey(key, it)).delete() }
+        analysisFile(id, inspectionKey(key, PitchEngine.RMVPE, 2)).delete()
+    }
+
+    fun deleteProject(id: String) = directory(id).deleteRecursively()
+
+    private fun atomic(file: AtomicFile, writer: (java.io.FileOutputStream) -> Unit) {
+        val stream = file.startWrite()
+        try {
+            writer(stream)
+            file.finishWrite(stream)
+        } catch (error: Throwable) {
+            file.failWrite(stream)
+            throw error
+        }
+    }
+}
+
+internal fun writePitchAnalysis(stream: OutputStream, analysis: Analysis) {
+    val out = DataOutputStream(stream.buffered())
+    out.writeInt(0x50495431)
+    out.writeInt(analysis.hop)
+    out.writeFloat(analysis.bpm)
+    out.writeInt(analysis.f0.size)
+    for (i in analysis.f0.indices) {
+        out.writeFloat(analysis.f0[i])
+        out.writeFloat(analysis.confidence[i])
+    }
+    out.writeInt(analysis.waveform.size)
+    analysis.waveform.forEach(out::writeFloat)
+    val raw = analysis.rawF0
+    val rawConfidence = analysis.rawConfidence
+    val rms = analysis.rms
+    // Keep the legacy prefix readable by older APKs.
+    if (raw != null && rawConfidence != null && rms != null) {
+        out.writeInt(0x50495432)
+        out.writeUTF(analysis.engine.name)
+        for (i in raw.indices) {
+            out.writeFloat(raw[i])
+            out.writeFloat(rawConfidence[i])
+            out.writeFloat(rms[i])
+        }
+    }
+    out.flush()
+}
+
+internal fun readPitchAnalysis(stream: InputStream): Analysis =
+    DataInputStream(stream.buffered()).use { input ->
         require(input.readInt() == 0x50495431) { "解析キャッシュを読み込めません" }
         val hop = input.readInt()
         val bpm = input.readFloat()
@@ -209,25 +238,3 @@ class ProjectStore(context: Context) {
         }
         Analysis(hop, f0, confidence, waveform, bpm, engine, raw, rawConfidence, rms)
     }
-
-    fun deleteStem(id: String, key: String) {
-        vocal(id, key).delete()
-        backing(id, key).delete()
-        analysisFile(id, key).delete()
-        PitchEngine.entries.forEach { analysisFile(id, inspectionKey(key, it)).delete() }
-        analysisFile(id, inspectionKey(key, PitchEngine.RMVPE, 2)).delete()
-    }
-
-    fun deleteProject(id: String) = directory(id).deleteRecursively()
-
-    private fun atomic(file: AtomicFile, writer: (java.io.FileOutputStream) -> Unit) {
-        val stream = file.startWrite()
-        try {
-            writer(stream)
-            file.finishWrite(stream)
-        } catch (error: Throwable) {
-            file.failWrite(stream)
-            throw error
-        }
-    }
-}

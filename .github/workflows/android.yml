@@ -185,7 +185,7 @@ jobs:
           fi
           cat >> "$archive" <<EOF
 
-          RMVPEの10 ms解析をエディターの既定にし、候補追跡、無声判定、チャンク境界を改善しました。設定から高速YINとHQ分離付きの最高精度も選べます。
+          RMVPEのモデル初期化時のメモリ使用量を削減しました。RMVPEは専用プロセスで実行し、処理プロセスが終了した場合はYINに切り替えて取り込みを続けます。
 
           - [軽量 APK](https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$APK) で RMVPE を使う場合は設定からモデルを取得します。
           - [RMVPE 同梱 APK](https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$OFFLINE_APK) は音程解析モデルを機内モードで展開・使用できます。

@@ -117,7 +117,6 @@ class SeparationService : Service() {
                     SeparationStatus.Finished(source.id, result("音程解析が完了しました"), openResult = true, request = request)
                 } else {
                     val separationMode = mode
-                    RmvpeSession.release()
                     val graph = ModelStore(this@SeparationService).prepareDetailed(separationMode) { update(it.text, it.fraction) }
                     ensureActive()
                     if (project == null) SeparationStatus.Finished(null, "${separationMode.label}モデルを保存しました", request = request)

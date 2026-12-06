@@ -1,10 +1,13 @@
 package com.pitchline.android
 
-import android.net.Uri
+import android.app.ActivityManager
 import android.content.ContextWrapper
+import android.net.Uri
+import android.os.Process
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -161,6 +164,41 @@ class DeviceAudioTest {
             assertEquals(PitchEngine.PRECISE, fallback.engine)
             assertTrue(messages.isNotEmpty())
             assertEquals(215f, fallback.pitchAt(.5, info.rate), 2f)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun rmvpeWorkerExitFallsBackToYinAndASecondAnalysisCanUseRmvpe(): Unit = runBlocking {
+        val directory = File(context.cacheDir, "rmvpe-worker-test").apply { mkdirs() }
+        try {
+            val input = fixture(directory, "wav")
+            val pcm = File(directory, "source.pcm")
+            val info = AudioImport.decode(context, Uri.fromFile(input), pcm) {}
+            RmvpeModel.prepare(context) {}
+            val activityManager = context.getSystemService(ActivityManager::class.java)
+            val messages = mutableListOf<String>()
+            var terminated = false
+            val fallback = withTimeout(90_000) {
+                analyzeForProfile(context, pcm, info, PitchProfile.HIGH, false, { stage, fraction ->
+                    if (!terminated && stage == "RMVPEで音程を解析中" && fraction > 0f && fraction < 1f) {
+                        val worker = activityManager.runningAppProcesses.single { it.processName == "${context.packageName}:rmvpe" }
+                        assertTrue(worker.pid != Process.myPid())
+                        Process.killProcess(worker.pid)
+                        terminated = true
+                    }
+                }, messages::add)
+            }
+            assertTrue(terminated)
+            assertEquals(listOf("RMVPEの処理が中断されました"), messages)
+            assertEquals(PitchEngine.PRECISE, fallback.engine)
+            assertEquals(215f, fallback.pitchAt(.5, info.rate), 2f)
+
+            val retry = withTimeout(90_000) {
+                analyzeForProfile(context, pcm, info, PitchProfile.HIGH, false, { _, _ -> })
+            }
+            assertEquals(PitchEngine.RMVPE, retry.engine)
+            assertEquals(215f, retry.pitchAt(.5, info.rate), 8f)
         } finally {
             directory.deleteRecursively()
         }

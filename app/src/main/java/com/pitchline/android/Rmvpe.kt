@@ -29,8 +29,7 @@ object RmvpeModel {
     fun bundled(context: Context) = context.assets.list(ASSET_DIRECTORY)?.contains(FILENAME) == true
     fun local(context: Context): File? = file(context).takeIf { it.isFile && it.length() == BYTES }
     suspend fun delete(context: Context) = gate.withLock {
-        RmvpeSession.release()
-        file(context).delete()
+        RmvpeWorker.deleteModel(file(context))
     }
 
     suspend fun prepare(context: Context, progress: (ModelProgress) -> Unit): File = gate.withLock {
@@ -70,7 +69,8 @@ internal object RmvpeSession {
             options.setIntraOpNumThreads(if (xnnpack) 1 else 2)
             options.setInterOpNumThreads(1)
             options.addConfigEntry("session.intra_op.allow_spinning", "0")
-            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+            // Graph rewriting temporarily holds several copies of the RMVPE weights during startup.
+            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
             options.setMemoryPatternOptimization(false)
             options.setCPUArenaAllocator(false)
             if (xnnpack) options.addXnnpack(mapOf("intra_op_num_threads" to "2"))
@@ -132,13 +132,16 @@ suspend fun analyzeForProfile(
         val available = ActivityManager.MemoryInfo().also { context.getSystemService(ActivityManager::class.java).getMemoryInfo(it) }
         if (available.lowMemory || available.availMem - available.threshold < INFERENCE_HEADROOM_BYTES) "端末の空きメモリ不足" else try {
             val model = RmvpeModel.local(context) ?: RmvpeModel.prepare(context) { progress(it.text, it.fraction ?: 0f) }
-            return analyzeRmvpe(model, audio, info, profile.engine, isolatedVocal) { progress("RMVPEで音程を解析中", it) }
+            progress("RMVPEを初期化中", 0f)
+            return RmvpeWorker.analyze(context, model, audio, info, profile.engine, isolatedVocal) {
+                progress("RMVPEで音程を解析中", it)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
             android.util.Log.w("PitchlinePitch", "RMVPE failed", error)
-            "RMVPEを実行できませんでした"
+            if (error is RmvpeWorkerException) error.message else "RMVPEを実行できませんでした"
         } catch (_: OutOfMemoryError) {
             "RMVPEのメモリ不足"
         } catch (_: LinkageError) {

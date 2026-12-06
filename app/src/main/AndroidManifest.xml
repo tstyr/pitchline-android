@@ -16,5 +16,6 @@
             </intent-filter>
         </activity>
         <service android:name=".SeparationService" android:exported="false" android:foregroundServiceType="mediaProcessing|dataSync"/>
+        <service android:name=".RmvpeWorkerService" android:exported="false" android:process=":rmvpe"/>
     </application>
 </manifest>
