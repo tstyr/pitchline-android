@@ -62,6 +62,8 @@ Linux x86_64のCPU処理。AMD EPYC 9V74、CPUクォータ4コア相当。ONNX�
 
 同一チャンク列7回分を繰り返した参考測定では、1、2、4スレッドの中央値がそれぞれ3.072秒、2.587秒、2.714秒。同時実行していた環境の参考値とし、Android ARM64の速度を保証する測定には使わない。CPU 2スレッドを採用し、量子化とNNAPIは採用していない。
 
+Android 17 x86_64エミュレーターの同梱版で1.2秒の音声を解析した。CPUはセッション初期化込みで2.635秒、再利用時は0.102秒。テストプロセス全体の `VmHWM` は907,848 kB（約887 MiB）。同じ入力でXNNPACKをCPUフォールバック付きで登録すると、初期化込みで2.579秒で、CPUと1 Hzを超えて異なるフレームは0件だった。別ランナーでの軽量版の実測は初期化込み1.616秒、再利用時0.117秒、`VmHWM` 887,536 kB。実機での優位性を確認できないため、配布版の既定はCPUを使用する。 [同梱版のAndroid端末テスト](https://github.com/tstyr/pitchline-android/actions/runs/47743115974/job/146378681723) · [軽量版のAndroid端末テスト](https://github.com/tstyr/pitchline-android/actions/runs/47743116019/job/146378681363)
+
 ### 正解F0付きの合成テスト
 
 | エンジン | ソロ RPA | 伴奏・残響あり RPA | 310秒ソロ RPA |
@@ -89,9 +91,22 @@ RMVPE単独では、弱い基音をもつ一部の合成音が無声判定にな
 ## 配布と確認
 
 - 対象ブランチは `feature/vocal-analysis-training`。音程解析・エディターの実装コミットは `58505c8210e71d7c12da3b6f79eacd5c71c26dfb`。既存の `main` と applicationId `com.pitchline.android` を維持した。
-- CIはネイティブのF0・編集・再合成・分離回帰、DebugとCompactのユニットテスト・Lint、R8を適用したARM64 APKの検査、Android 17 x86_64の端末テストを通過した場合にタグから公開する。
+- CIでネイティブのF0・編集・再合成・分離回帰、DebugとCompactのユニットテスト・Lint、R8を適用したARM64 APKの検査、軽量版と同梱版それぞれのAndroid 17 x86_64端末テスト18件を確認した。端末テストはRMVPEの破損時フォールバック、逆相ステレオのビブラートと無声、元音源と編集結果、Undo、トラック保存・復元も含む。 [配布タグCI](https://github.com/tstyr/pitchline-android/actions/runs/47743115974)
 - 開発用APKは `app/build/outputs/apk/debug/app-debug.apk`、配布用の最適化Debug APKは `app/build/outputs/apk/compact/app-compact.apk`。同梱版は `-PpitchlineOfflineAssets=/path/to/assets` を指定して同じビルド種別から生成する。
 - GitHub Releasesの成果物とSHA-256は、[v0.7.0-pitch.3](https://github.com/tstyr/pitchline-android/releases/tag/v0.7.0-pitch.3)で確認できる。RMVPE本体は185,845,903バイトで、軽量版では設定から取得し、同梱版では初回に検証して内部ストレージへ展開する。Open-Unmixの重みは両方で初回取得が必要。モデルはAPKのRelease Assetにのみ同梱し、Git履歴には入れていない。[モデルの固定リビジョンとライセンス](https://huggingface.co/Scicom-intl/rmvpe-onnx/tree/df25b8a1296f183d0bd8ddabeb616f0dcbf26d54)
+
+### 公開したAPK
+
+公開タグのコミットは `4e2bcba9ac3ec5c5cd50cba74b85f8fd0e015d4e`。ローカルのDebug・Compactの単体テストは各32件、Lint、ARM64ネイティブビルドも成功した。 [タグCI](https://github.com/tstyr/pitchline-android/actions/runs/47743115974) · [機能ブランチCI](https://github.com/tstyr/pitchline-android/actions/runs/47743116019)
+
+ARM64、Android 9以降、R8最適化済みのDebug署名。両APKの証明書SHA-256は `5597ccdbb6bc833a7b55fdd8719fb7e19441a112377e8facd152c73c91496aa4`。GitHubから再取得し、ファイルのSHA-256と署名を照合した。両APKのネイティブライブラリの16 KiBアラインメントを検査し、同梱版ではRMVPE本体とライセンスを確認した。ワークスペースでの取得先は `/workspace/shared/downloads/`。
+
+| APK | バイト | SHA-256 |
+| --- | ---: | --- |
+| [軽量版](https://github.com/tstyr/pitchline-android/releases/download/v0.7.0-pitch.3/Pitchline-v0.7.0-pitch.3-arm64-debug.apk) | 11,681,593 | `fdaaf48070c2d44fea3dfdc10b97cd199124ed05df35262c08daec34391a3b17` |
+| [RMVPE同梱版](https://github.com/tstyr/pitchline-android/releases/download/v0.7.0-pitch.3/Pitchline-v0.7.0-pitch.3-arm64-offline-debug.apk) | 179,823,898 | `c58f634f6ebd1eff83aa96c940bd53cdfbf965dc0b8832dabc7385eddc334450` |
+
+`v0.6.0-vocal.2` のDebug署名とは証明書が異なるため、上書き更新には対応しない。アンインストールの前にスタジオの設定からプロジェクトをZIPにバックアップし、導入後にライブラリから復元する。
 
 ## 未解決の問題
 

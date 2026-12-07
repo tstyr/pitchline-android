@@ -4,11 +4,9 @@ Android 上で歌唱の音程解析、ボーカル比較、音感トレーニン
 
 ## APK の直接ダウンロード
 
-[歌唱分析・トレーニング版の最新プレリリース](https://github.com/tstyr/pitchline-android/releases) · [v0.5.0-vocal.2](https://github.com/tstyr/pitchline-android/releases/tag/v0.5.0-vocal.2)
+[軽量版（11.68 MB）](https://github.com/tstyr/pitchline-android/releases/download/v0.7.0-pitch.3/Pitchline-v0.7.0-pitch.3-arm64-debug.apk) · [RMVPE同梱版（179.82 MB）](https://github.com/tstyr/pitchline-android/releases/download/v0.7.0-pitch.3/Pitchline-v0.7.0-pitch.3-arm64-offline-debug.apk) · [リリースとSHA-256](https://github.com/tstyr/pitchline-android/releases/tag/v0.7.0-pitch.3)
 
-[Pitchline v0.4.0-debug.1 ARM64 APK（10.29 MB）をダウンロード](https://github.com/tstyr/pitchline-android/releases/download/v0.4.0-debug.1/Pitchline-v0.4.0-debug.1-arm64-debug.apk) · [SHA-256](https://github.com/tstyr/pitchline-android/releases/download/v0.4.0-debug.1/Pitchline-v0.4.0-debug.1-arm64-debug.apk.sha256) · [Release](https://github.com/tstyr/pitchline-android/releases/tag/v0.4.0-debug.1)
-
-スマホのブラウザで APK のリンクを開いてください。チャット内のファイルプレビューを経由せず取得できます。配布用署名鍵は未設定のため、これは **テスト用 Debug 署名のプレリリース**です。R8 の最適化を有効にするため、アプリの `debuggable` は false にしています。Galaxy S26 実機での動作は未確認です。
+ARM64、Android 9以降、R8最適化済みのDebug署名。軽量版でRMVPEを使う場合は設定からモデルを取得します。同梱版では初回からRMVPEをオフラインで利用できます。 以前のDebug版から更新する場合は、先にプロジェクトをZIPにバックアップしてください。
 
 ## スタジオ・歌唱比較
 
