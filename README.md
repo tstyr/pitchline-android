@@ -4,7 +4,7 @@ Android 上で歌唱の音程解析、ボーカル比較、音感トレーニン
 
 ## APK の直接ダウンロード
 
-[軽量版](https://github.com/tstyr/pitchline-android/releases/download/v0.7.0-pitch.5/Pitchline-v0.7.0-pitch.5-arm64-debug.apk) · [RMVPE同梱版](https://github.com/tstyr/pitchline-android/releases/download/v0.7.0-pitch.5/Pitchline-v0.7.0-pitch.5-arm64-offline-debug.apk) · [リリースとSHA-256](https://github.com/tstyr/pitchline-android/releases/tag/v0.7.0-pitch.5)
+[軽量版](https://github.com/tstyr/pitchline-android/releases/download/v0.7.0-pitch.6/Pitchline-v0.7.0-pitch.6-arm64-debug.apk) · [RMVPE同梱版](https://github.com/tstyr/pitchline-android/releases/download/v0.7.0-pitch.6/Pitchline-v0.7.0-pitch.6-arm64-offline-debug.apk) · [リリースとSHA-256](https://github.com/tstyr/pitchline-android/releases/tag/v0.7.0-pitch.6)
 
 ARM64、Android 9以降、R8最適化済みのDebug署名。軽量版でRMVPEを使う場合は設定からモデルを取得します。同梱版では初回からRMVPEをオフラインで利用できます。 以前のDebug版から更新する場合は、先にプロジェクトをZIPにバックアップしてください。
 

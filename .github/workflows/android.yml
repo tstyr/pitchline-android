@@ -185,7 +185,7 @@ jobs:
           fi
           cat >> "$archive" <<EOF
 
-          高精度・最高精度の解析には RMVPE を使います。RMVPE の処理プロセスが終了した場合は、短い区間と1スレッドで再試行します。解析を完了できないときは理由を表示します。
+          Galaxy S26 の Snapdragon SM8850 で RMVPE の実行時に不正命令で終了する問題に対応し、ONNX Runtime Android を 1.25.1 に更新しました。停止位置は [ONNX Runtime の既知の問題](https://github.com/microsoft/onnxruntime/issues/27884) と一致します。高精度・最高精度では RMVPE で解析します。
 
           - [軽量 APK](https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$APK) で RMVPE を使う場合は設定からモデルを取得します。
           - [RMVPE 同梱 APK](https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$OFFLINE_APK) は音程解析モデルを機内モードで展開・使用できます。

@@ -8,7 +8,7 @@ Bundled license texts are in [app/src/main/assets/licenses](app/src/main/assets/
 | Gradle and Wrapper | 8.13 | [Apache-2.0](app/src/main/assets/licenses/Apache-2.0.txt) |
 | AndroidX, Jetpack Compose, Material icons | Compose BOM 2025.05.01, Activity 1.10.1, Lifecycle 2.9.1 | [Apache-2.0](app/src/main/assets/licenses/Apache-2.0.txt) |
 | Kotlin, Coroutines, Serialization | 2.1.21, 1.10.2, 1.8.1 | [Apache-2.0](app/src/main/assets/licenses/Apache-2.0.txt) |
-| ONNX Runtime Android | 1.23.2 | [MIT](app/src/main/assets/licenses/ONNX-Runtime.txt) and [third-party notices](app/src/main/assets/licenses/ONNX-Runtime-ThirdPartyNotices.txt) |
+| ONNX Runtime Android | 1.25.1 | [MIT](app/src/main/assets/licenses/ONNX-Runtime.txt) and [third-party notices](app/src/main/assets/licenses/ONNX-Runtime-ThirdPartyNotices.txt) |
 | Open-Unmix checkpoint and network architecture | [UMX](https://doi.org/10.5281/zenodo.3370486), [UMXHQ](https://doi.org/10.5281/zenodo.3370489) | [MIT](app/src/main/assets/licenses/Open-Unmix.txt) |
 | ML Kit Japanese Text Recognition | [Google Play services 16.0.2](https://developers.google.com/ml-kit/vision/text-recognition/v2/android) | [ML Kit terms](https://developers.google.com/ml-kit/terms) |
 | RMVPE ONNX (optional model) | [Scicom export](https://huggingface.co/Scicom-intl/rmvpe-onnx/tree/df25b8a1296f183d0bd8ddabeb616f0dcbf26d54) | [MIT](https://huggingface.co/Scicom-intl/rmvpe-onnx/blob/df25b8a1296f183d0bd8ddabeb616f0dcbf26d54/LICENSE), [original Apache-2.0](https://huggingface.co/Scicom-intl/rmvpe-onnx/blob/df25b8a1296f183d0bd8ddabeb616f0dcbf26d54/LICENSE-RMVPE-original) |
