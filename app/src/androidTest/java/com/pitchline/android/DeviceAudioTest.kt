@@ -103,7 +103,7 @@ class DeviceAudioTest {
         }
     }
 
-    @Test fun rmvpeDownloadsAndRunsOnAndroidCpu() = runBlocking {
+    @Test fun rmvpeDownloadsAndRunsOnAndroidCpu(): Unit = runBlocking {
         val directory = File(context.cacheDir, "rmvpe-test").apply { mkdirs() }
         try {
             val fixture = fixture(directory, "wav")
@@ -142,7 +142,7 @@ class DeviceAudioTest {
         }
     }
 
-    @Test fun engineProfileHandlesMissingOrUnreadableWeightsAndPreservesThePitchTrack() = runBlocking {
+    @Test fun engineProfileHandlesMissingOrUnreadableWeightsAndPreservesThePitchTrack(): Unit = runBlocking {
         val directory = File(context.cacheDir, "rmvpe-fallback-test").apply { mkdirs() }
         try {
             val isolated = object : ContextWrapper(context) {
@@ -166,7 +166,7 @@ class DeviceAudioTest {
         }
     }
 
-    @Test fun rmvpePreservesVibratoAcrossAChunkBoundaryAndDoesNotConnectSilence() = runBlocking {
+    @Test fun rmvpePreservesVibratoAcrossAChunkBoundaryAndDoesNotConnectSilence(): Unit = runBlocking {
         val directory = File(context.cacheDir, "rmvpe-boundary-test").apply { mkdirs() }
         try {
             val rate = 22050

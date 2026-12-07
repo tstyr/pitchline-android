@@ -250,76 +250,86 @@ private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel 
                     if (cutterOpen) {
                         CutterScreen(onClose = { cutterOpen = false })
                     } else {
-                        Column(Modifier.weight(1f)) {
-                            when (destination) {
-                                Destination.HOME, Destination.LIBRARY -> {
-                                    val library = destination == Destination.LIBRARY
-                                    if (library) Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)) {
-                                        LibraryTab.entries.forEach { tab ->
-                                            SmallAction(tab.title, !locked, libraryTab == tab) { libraryTab = tab }
+                        Box(Modifier.weight(1f)) {
+                            Column(Modifier.fillMaxSize()) {
+                                when (destination) {
+                                    Destination.HOME, Destination.LIBRARY -> {
+                                        val library = destination == Destination.LIBRARY
+                                        if (library) Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)) {
+                                            LibraryTab.entries.forEach { tab ->
+                                                SmallAction(tab.title, !locked, libraryTab == tab) { libraryTab = tab }
+                                            }
                                         }
+                                        if (library && libraryTab == LibraryTab.PROJECTS) {
+                                            TextButton(onClick = { restore.launch(arrayOf("application/zip", "application/octet-stream")) },
+                                                enabled = !locked, modifier = Modifier.padding(horizontal = 8.dp)) {
+                                                Text("バックアップを復元")
+                                            }
+                                        }
+                                        if (library && libraryTab == LibraryTab.RECORDINGS) {
+                                            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
+                                                Label("練習録音", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                                                RecordingRows(vocalState.recent, vocal, compareRecording, !locked && !vocalState.recording)
+                                                Label("楽曲の歌唱テイク", fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.padding(top = 16.dp))
+                                                TrackLibrary(session.recent, model, references = false, enabled = !locked, open = openTrackFromLibrary)
+                                            }
+                                        } else if (library && libraryTab == LibraryTab.REFERENCES) {
+                                            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
+                                                Label("リファレンス音源", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                                                TrackLibrary(session.recent, model, references = true, enabled = !locked, open = openTrackFromLibrary)
+                                            }
+                                        } else if (library && libraryTab == LibraryTab.KARAOKE) {
+                                            KaraokeLibrary()
+                                        } else Home(
+                                            session, !locked, { model.setStudioMode(StudioMode.EDIT); open() },
+                                            { id ->
+                                                val growth = library && libraryTab == LibraryTab.GROWTH
+                                                model.setStudioMode(if (growth) StudioMode.COMPARISON else StudioMode.EDIT)
+                                                if (growth) growthProject = id
+                                                if (editor?.project?.id == id) destination = Destination.STUDIO else model.open(id)
+                                            },
+                                            onSettings = { dialog = "settings" }, onCutter = { model.pause(); cutterOpen = true },
+                                            onAnalyze = { model.setStudioMode(StudioMode.ANALYSIS); open() },
+                                            onCompare = { model.setStudioMode(StudioMode.COMPARISON); open() },
+                                            onTrain = { model.pause(); voicePractice = false; destination = Destination.TRAINING },
+                                            library = library, latestPractice = vocalState.recent.firstOrNull(),
+                                            libraryHeading = if (library) libraryTab.title else null,
+                                        )
                                     }
-                                    if (library && libraryTab == LibraryTab.PROJECTS) {
-                                        TextButton(onClick = { restore.launch(arrayOf("application/zip", "application/octet-stream")) },
-                                            enabled = !locked, modifier = Modifier.padding(horizontal = 8.dp)) {
-                                            Text("バックアップを復元")
-                                        }
+                                    Destination.STUDIO -> if (editor != null) {
+                                        Editor(session, editor, model, !locked, { dialog = it }, leaveEditor, fullscreen,
+                                            { fullscreen = !fullscreen },
+                                            { role ->
+                                                trackRole = role
+                                                trackPicker.launch(if (role == TrackRole.MIDI) {
+                                                    arrayOf("audio/midi", "audio/x-midi", "application/x-midi", "application/octet-stream")
+                                                } else audioTypes)
+                                            },
+                                            { seed -> model.pause(); practice = seed; voicePractice = false; destination = Destination.TRAINING })
+                                    } else {
+                                        Home(session, !locked, { model.setStudioMode(StudioMode.EDIT); open() }, model::open,
+                                            { dialog = "settings" }, { cutterOpen = true },
+                                            { model.setStudioMode(StudioMode.ANALYSIS); open() },
+                                            { model.setStudioMode(StudioMode.COMPARISON); open() },
+                                            { voicePractice = false; destination = Destination.TRAINING }, library = false)
                                     }
-                                    if (library && libraryTab == LibraryTab.RECORDINGS) {
-                                        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
-                                            Label("練習録音", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                                            RecordingRows(vocalState.recent, vocal, compareRecording, !locked && !vocalState.recording)
-                                            Label("楽曲の歌唱テイク", fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.padding(top = 16.dp))
-                                            TrackLibrary(session.recent, model, references = false, enabled = !locked, open = openTrackFromLibrary)
+                                    Destination.TRAINING -> {
+                                        Row(Modifier.padding(horizontal = 8.dp)) {
+                                            SmallAction("音感", !vocalState.recording, !voicePractice) { voicePractice = false }
+                                            SmallAction("発声", true, voicePractice) { voicePractice = true }
                                         }
-                                    } else if (library && libraryTab == LibraryTab.REFERENCES) {
-                                        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
-                                            Label("リファレンス音源", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                                            TrackLibrary(session.recent, model, references = true, enabled = !locked, open = openTrackFromLibrary)
-                                        }
-                                    } else if (library && libraryTab == LibraryTab.KARAOKE) {
-                                        KaraokeLibrary()
-                                    } else Home(
-                                        session, !locked, { model.setStudioMode(StudioMode.EDIT); open() },
-                                        { id ->
-                                            val growth = library && libraryTab == LibraryTab.GROWTH
-                                            model.setStudioMode(if (growth) StudioMode.COMPARISON else StudioMode.EDIT)
-                                            if (growth) growthProject = id
-                                            if (editor?.project?.id == id) destination = Destination.STUDIO else model.open(id)
-                                        },
-                                        onSettings = { dialog = "settings" }, onCutter = { model.pause(); cutterOpen = true },
-                                        onAnalyze = { model.setStudioMode(StudioMode.ANALYSIS); open() },
-                                        onCompare = { model.setStudioMode(StudioMode.COMPARISON); open() },
-                                        onTrain = { model.pause(); voicePractice = false; destination = Destination.TRAINING },
-                                        library = library, latestPractice = vocalState.recent.firstOrNull(),
-                                        libraryHeading = if (library) libraryTab.title else null,
-                                    )
+                                        if (voicePractice) VocalPracticeScreen(vocal, compareRecording)
+                                        else EarTrainingScreen(practice) { practice = null }
+                                    }
                                 }
-                                Destination.STUDIO -> if (editor != null) {
-                                    Editor(session, editor, model, !locked, { dialog = it }, leaveEditor, fullscreen,
-                                        { fullscreen = !fullscreen },
-                                        { role ->
-                                            trackRole = role
-                                            trackPicker.launch(if (role == TrackRole.MIDI) {
-                                                arrayOf("audio/midi", "audio/x-midi", "application/x-midi", "application/octet-stream")
-                                            } else audioTypes)
-                                        },
-                                        { seed -> model.pause(); practice = seed; voicePractice = false; destination = Destination.TRAINING })
-                                } else {
-                                    Home(session, !locked, { model.setStudioMode(StudioMode.EDIT); open() }, model::open,
-                                        { dialog = "settings" }, { cutterOpen = true },
-                                        { model.setStudioMode(StudioMode.ANALYSIS); open() },
-                                        { model.setStudioMode(StudioMode.COMPARISON); open() },
-                                        { voicePractice = false; destination = Destination.TRAINING }, library = false)
-                                }
-                                Destination.TRAINING -> {
-                                    Row(Modifier.padding(horizontal = 8.dp)) {
-                                        SmallAction("音感", !vocalState.recording, !voicePractice) { voicePractice = false }
-                                        SmallAction("発声", true, voicePractice) { voicePractice = true }
-                                    }
-                                    if (voicePractice) VocalPracticeScreen(vocal, compareRecording)
-                                    else EarTrainingScreen(practice) { practice = null }
+                            }
+                            val message = session.message
+                            if (!locked && message != null) {
+                                LaunchedEffect(message) { delay(6000); model.dismissMessage() }
+                                Snackbar(Modifier.align(Alignment.BottomCenter).padding(12.dp).widthIn(max = 480.dp),
+                                    dismissAction = { IconButton(model::dismissMessage) { Icon(Icons.Default.Close, "閉じる") } }) {
+                                    Label(message)
                                 }
                             }
                         }
@@ -353,15 +363,6 @@ private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel 
                                 modifier = Modifier.fillMaxWidth().padding(top = 5.dp), color = aqua)
                             else LinearProgressIndicator(progress = { progress.percent / 100f },
                                 modifier = Modifier.fillMaxWidth().padding(top = 5.dp), color = aqua)
-                        }
-                    }
-                } else {
-                    val message = session.message
-                    if (message != null) {
-                        LaunchedEffect(message) { delay(6000); model.dismissMessage() }
-                        Snackbar(Modifier.align(Alignment.BottomCenter).padding(12.dp).widthIn(max = 480.dp),
-                            dismissAction = { IconButton(model::dismissMessage) { Icon(Icons.Default.Close, "閉じる") } }) {
-                            Label(message)
                         }
                     }
                 }

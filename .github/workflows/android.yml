@@ -71,6 +71,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             scripts/fetch-rmvpe.sh "$RUNNER_TEMP/pitchline-offline-assets"
             args+=("-PpitchlineOfflineAssets=$RUNNER_TEMP/pitchline-offline-assets")
+            echo "PITCHLINE_OFFLINE_ASSETS=$RUNNER_TEMP/pitchline-offline-assets" >> "$GITHUB_ENV"
           fi
           ./gradlew --no-daemon -PpitchlineEmulator -PpitchlineTestBuildType=compact "${args[@]}" :app:assembleCompact :app:assembleCompactAndroidTest
       - uses: reactivecircus/android-emulator-runner@v2

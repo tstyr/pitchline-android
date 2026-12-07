@@ -84,14 +84,14 @@ RMVPE単独では、弱い基音をもつ一部の合成音が無声判定にな
 | 音程解析・保存・進捗 | `Rmvpe.kt`、`ModelDownload.kt`、`Processing.kt`、`SeparationService.kt`、`Project.kt` |
 | 編集・比較・画面 | `Editing.kt`、`PianoRoll.kt`、`CurveDecimation.kt`、`MainModel.kt`、`MainActivity.kt`、`StudioPanels.kt`、`Playback.kt`、`VocalComparison.kt`、`EarTraining.kt` |
 | テストとベンチマーク | `EditingTest.kt`、`DeviceAudioTest.kt`、`scripts/dsp_test.cpp`、`scripts/pitch-benchmark.cpp`、`scripts/benchmark-rmvpe.py` |
-| APKとCI | `app/build.gradle.kts`、`.github/workflows/android.yml`、`scripts/fetch-rmvpe.sh`、`scripts/apk-report.py`、`README.md`、`THIRD_PARTY_LICENSES.md` |
+| APKとCI | `app/build.gradle.kts`、`.github/workflows/android.yml`、`scripts/fetch-rmvpe.sh`、`scripts/apk-report.py`、`scripts/test-device.sh`、`README.md`、`THIRD_PARTY_LICENSES.md` |
 
 ## 配布と確認
 
 - 対象ブランチは `feature/vocal-analysis-training`。音程解析・エディターの実装コミットは `58505c8210e71d7c12da3b6f79eacd5c71c26dfb`。既存の `main` と applicationId `com.pitchline.android` を維持した。
 - CIはネイティブのF0・編集・再合成・分離回帰、DebugとCompactのユニットテスト・Lint、R8を適用したARM64 APKの検査、Android 17 x86_64の端末テストを通過した場合にタグから公開する。
 - 開発用APKは `app/build/outputs/apk/debug/app-debug.apk`、配布用の最適化Debug APKは `app/build/outputs/apk/compact/app-compact.apk`。同梱版は `-PpitchlineOfflineAssets=/path/to/assets` を指定して同じビルド種別から生成する。
-- GitHub Releasesの成果物とSHA-256は、[v0.7.0-pitch.1](https://github.com/tstyr/pitchline-android/releases/tag/v0.7.0-pitch.1)で確認できる。RMVPE本体は185,845,903バイトで、軽量版では設定から取得し、同梱版では初回に検証して内部ストレージへ展開する。Open-Unmixの重みは両方で初回取得が必要。モデルはAPKのRelease Assetにのみ同梱し、Git履歴には入れていない。[モデルの固定リビジョンとライセンス](https://huggingface.co/Scicom-intl/rmvpe-onnx/tree/df25b8a1296f183d0bd8ddabeb616f0dcbf26d54)
+- GitHub Releasesの成果物とSHA-256は、[v0.7.0-pitch.2](https://github.com/tstyr/pitchline-android/releases/tag/v0.7.0-pitch.2)で確認できる。RMVPE本体は185,845,903バイトで、軽量版では設定から取得し、同梱版では初回に検証して内部ストレージへ展開する。Open-Unmixの重みは両方で初回取得が必要。モデルはAPKのRelease Assetにのみ同梱し、Git履歴には入れていない。[モデルの固定リビジョンとライセンス](https://huggingface.co/Scicom-intl/rmvpe-onnx/tree/df25b8a1296f183d0bd8ddabeb616f0dcbf26d54)
 
 ## 未解決の問題
 
