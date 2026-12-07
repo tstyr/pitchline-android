@@ -447,7 +447,10 @@ fun PianoRoll(
                     StudioGraph.PITCH -> {
                         if (showBase) series("base", baseColor, primaryStep, ::y) { i, _ -> pitch(primary.f0.getOrElse(i) { 0f }) }
                         if (showRaw && mode == StudioMode.ANALYSIS) primary.rawF0?.let { values ->
-                            series("raw", Color(0xFFD7AE78), primaryStep, ::y) { i, _ -> pitch(values.getOrElse(i) { 0f }) }
+                            series("raw", Color(0xFFD7AE78), primaryStep, ::y) { i, _ ->
+                                if (primary.engine.usesRmvpe && primary.f0.getOrElse(i) { 0f } <= 0f) Float.NaN
+                                else pitch(values.getOrElse(i) { 0f })
+                            }
                         }
                         if (comparison) {
                             for (track in editor.comparison.tracks.filter(VocalTrack::visible)) {

@@ -65,7 +65,7 @@ Java_com_pitchline_android_NativeDsp_trackPitch(JNIEnv* env, jobject, jfloatArra
 
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_pitchline_android_NativeDsp_trackSalience(JNIEnv* env, jobject, jfloatArray input, jfloatArray earlier,
-                                                  jfloatArray envelope, jboolean strict, jfloatArray wave, jint first) {
+                                                  jfloatArray envelope, jboolean strict, jfloatArray wave, jint first, jboolean isolated) {
     return run(env, [&] {
         Floats salience(env, input), overlap(env, earlier), rms(env, envelope);
         if (salience.length() != rms.length() * pitchline::rmvpeBins ||
@@ -73,12 +73,9 @@ Java_com_pitchline_android_NativeDsp_trackSalience(JNIEnv* env, jobject, jfloatA
             throw std::invalid_argument("Invalid RMVPE salience shape");
         }
         const int length = overlap.length() / pitchline::rmvpeBins;
-        const auto pitch = [&] {
-            if (!wave) return pitchline::trackSalience(salience.data(), overlap.data(), length, rms.data(), rms.length(), strict);
-            Floats mono(env, wave);
-            return pitchline::trackSalience(salience.data(), overlap.data(), length, rms.data(), rms.length(),
-                strict, mono.data(), mono.length(), first);
-        }();
+        Floats mono(env, wave);
+        const auto pitch = pitchline::trackSalience(salience.data(), overlap.data(), length, rms.data(), rms.length(),
+            strict, mono.data(), mono.length(), first, isolated);
         std::vector<float> output;
         output.reserve(4 * pitch.size());
         for (const auto& frame : pitch) {

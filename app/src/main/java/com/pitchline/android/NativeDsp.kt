@@ -8,7 +8,7 @@ object NativeDsp {
         input: FloatArray, channels: Int, rate: Int, hop: Int, first: Int, count: Int, precise: Boolean,
     ): FloatArray
     external fun trackSalience(
-        input: FloatArray, overlap: FloatArray, rms: FloatArray, strict: Boolean, mono: FloatArray?, first: Int,
+        input: FloatArray, overlap: FloatArray, rms: FloatArray, strict: Boolean, mono: FloatArray, first: Int, isolatedVocal: Boolean,
     ): FloatArray
     external fun resynthesize(
         input: FloatArray, channels: Int, rate: Int, hop: Int, origin: Int,

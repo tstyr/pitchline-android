@@ -32,6 +32,21 @@ class EditingTest {
         assertEquals(midi(analysis.f0[30]), target.midi[30], 0.001f)
     }
 
+    @Test fun rmvpeNotesStopAtEachUnvoicedFrameAndKeepAShortStableHighNote() {
+        val f0 = FloatArray(75) { frame ->
+            when (frame) {
+                28, 57, 63 -> 0f
+                in 58..62 -> 552f
+                else -> frequency(57 + 0.68f * sin(frame * .01 * 2 * PI * 6).toFloat())
+            }
+        }
+        val measured = Analysis(480, f0, FloatArray(75) { 0.90f }, floatArrayOf(.5f), 0f, PitchEngine.RMVPE)
+        val notes = segment(measured, 48000)
+        assertEquals(listOf(0 until 28, 29 until 57, 58 until 63, 64 until 75), notes.map { it.start until it.end })
+        assertEquals(midi(552f), notes[2].center, .001f)
+        assertTrue(targetCurve(measured, notes, 48000).midi[28].isNaN())
+    }
+
     @Test fun tenMillisecondNotesKeepVibratoAndRequireASustainedChange() {
         val f0 = FloatArray(100) { i ->
             frequency(57f + if (i in 22..23) 12f else if (i >= 55) 7f else

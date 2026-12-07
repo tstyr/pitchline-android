@@ -252,7 +252,7 @@ internal suspend fun trackRmvpe(
                             buffer.get(activations)
                             val level = FloatArray(right - left) { rms[analysisFrame(left + it).coerceIn(rms.indices)] }
                             val tracked = NativeDsp.trackSalience(activations, earlier, level, strict,
-                                chunk.takeIf { isolatedVocal }, (left - origin) * MODEL_HOP)
+                                chunk, (left - origin) * MODEL_HOP, isolatedVocal)
                             earlier = if (until < count) activations.copyOfRange((until - TRACK_CONTEXT - left) * BINS, activations.size)
                                 else FloatArray(0)
                             tracked

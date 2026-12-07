@@ -107,11 +107,18 @@ fun segment(analysis: Analysis, rate: Int): List<Note> {
     val minimum = (0.055 * framesPerSecond).roundToInt().coerceAtLeast(3)
     val stable = (0.045 * framesPerSecond).roundToInt().coerceAtLeast(3)
     val gap = (0.025 * framesPerSecond).roundToInt().coerceAtLeast(1)
+    val rmvpe = analysis.engine.usesRmvpe
     var start = 0
     fun add(end: Int) {
-        if (end - start >= minimum) {
+        val size = end - start
+        val shortStable = rmvpe && size in stable until minimum &&
+            (start until end).all { analysis.confidence[it] >= 0.65f } &&
+            (start until end).maxOf { voiced[it] } - (start until end).minOf { voiced[it] } < 0.9f
+        if (size >= minimum || shortStable) {
             val sorted = (start until end).mapNotNull { voiced[it].takeIf(Float::isFinite) }.sorted()
-            if (sorted.size >= minimum - 1) result += Note(start.toLong() + 1, start, end, sorted[sorted.size / 2])
+            if (sorted.size >= minimum - 1 || shortStable) {
+                result += Note(start.toLong() + 1, start, end, sorted[sorted.size / 2])
+            }
         }
     }
     fun sustainedJump(index: Int): Boolean {
@@ -137,6 +144,7 @@ fun segment(analysis: Analysis, rate: Int): List<Note> {
         var end = start + 1
         while (end < pitch.size) {
             if (pitch[end] <= 0f) {
+                if (rmvpe) break
                 val next = (end + 1..minOf(end + gap, pitch.lastIndex)).firstOrNull { pitch[it] > 0f }
                 if (next == null || end < start + 3 || abs(voiced[next] - voiced[end - 1]) > 0.42f ||
                     next == pitch.lastIndex || pitch[next + 1] <= 0f || abs(voiced[next + 1] - voiced[next]) > 0.45f) break

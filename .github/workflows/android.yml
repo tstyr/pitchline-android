@@ -185,7 +185,7 @@ jobs:
           fi
           cat >> "$archive" <<EOF
 
-          Galaxy S26 の Snapdragon SM8850 で RMVPE の実行時に不正命令で終了する問題に対応し、ONNX Runtime Android を 1.25.1 に更新しました。停止位置は [ONNX Runtime の既知の問題](https://github.com/microsoft/onnxruntime/issues/27884) と一致します。高精度・最高精度では RMVPE で解析します。
+          高精度・最高精度の RMVPE に、モデルの確信度、波形の周期性、音量を使う有声判定を追加しました。前後の音程と波形が裏付ける短いオクターブ誤検出を補正し、無声音でピッチ曲線と新規ノートを分割します。保存済みの編集グリッドや履歴は引き続き開けます。
 
           - [軽量 APK](https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$APK) で RMVPE を使う場合は設定からモデルを取得します。
           - [RMVPE 同梱 APK](https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$OFFLINE_APK) は音程解析モデルを機内モードで展開・使用できます。

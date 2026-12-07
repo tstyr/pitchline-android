@@ -67,8 +67,16 @@ class ProjectStore(context: Context) {
     private fun analysisFile(id: String, key: String) = AtomicFile(File(directory(id), "pitch-$key.bin"))
 
     private fun comparisonFile(id: String) = AtomicFile(File(directory(id), "comparison.json"))
-    private fun inspectionKey(key: String, engine: PitchEngine, version: Int = if (engine.usesRmvpe) 3 else 2) =
+    private fun inspectionKey(key: String, engine: PitchEngine, version: Int = if (engine.usesRmvpe) 4 else 2) =
         "$key-inspection-v$version-${engine.name.lowercase()}"
+
+    private fun deleteInspections(id: String, key: String) {
+        for (engine in PitchEngine.entries) {
+            analysisFile(id, inspectionKey(key, engine)).delete()
+            if (engine.usesRmvpe) analysisFile(id, inspectionKey(key, engine, 3)).delete()
+        }
+        analysisFile(id, inspectionKey(key, PitchEngine.RMVPE, 2)).delete()
+    }
     fun trackAudio(id: String, track: String): File {
         require(UUID.fromString(track).toString() == track)
         return File(directory(id), "track-$track.pcm")
@@ -90,8 +98,7 @@ class ProjectStore(context: Context) {
     fun deleteTrack(id: String, track: String) {
         trackAudio(id, track).delete()
         analysisFile(id, "track-$track").delete()
-        PitchEngine.entries.forEach { analysisFile(id, inspectionKey("track-$track", it)).delete() }
-        analysisFile(id, inspectionKey("track-$track", PitchEngine.RMVPE, 2)).delete()
+        deleteInspections(id, "track-$track")
     }
 
     private fun preciseKey(project: Project, track: String?) = if (track == null) project.analysisKey else "track-$track"
@@ -109,9 +116,12 @@ class ProjectStore(context: Context) {
         writeAnalysis(project.id, inspectionKey(preciseKey(project, track), engine), analysis)
 
     fun effectiveTrackAnalysis(project: Project, track: VocalTrack) =
-        track.analysisEngine?.let {
-            cachedInspection(project, it, track.id) ?: if (it == PitchEngine.RMVPE)
-                readCachedAnalysis(project.id, inspectionKey("track-${track.id}", it, 2)) else null
+        track.analysisEngine?.let { engine ->
+            cachedInspection(project, engine, track.id) ?: if (engine.usesRmvpe) {
+                val key = "track-${track.id}"
+                readCachedAnalysis(project.id, inspectionKey(key, engine, 3)) ?: if (engine == PitchEngine.RMVPE)
+                    readCachedAnalysis(project.id, inspectionKey(key, engine, 2)) else null
+            } else null
         } ?: trackAnalysis(project.id, track.id)
 
     @Synchronized
@@ -163,8 +173,7 @@ class ProjectStore(context: Context) {
         vocal(id, key).delete()
         backing(id, key).delete()
         analysisFile(id, key).delete()
-        PitchEngine.entries.forEach { analysisFile(id, inspectionKey(key, it)).delete() }
-        analysisFile(id, inspectionKey(key, PitchEngine.RMVPE, 2)).delete()
+        deleteInspections(id, key)
     }
 
     fun deleteProject(id: String) = directory(id).deleteRecursively()

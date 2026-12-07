@@ -19,7 +19,7 @@ std::vector<Pitch> detect(const float* audio, int frames, int channels, int rate
 constexpr int rmvpeBins = 360;
 std::vector<PitchEstimate> trackSalience(const float* salience, const float* overlap, int overlapFrames,
                                        const float* rms, int frames, bool strict,
-                                       const float* mono = nullptr, int samples = 0, int first = 0);
+                                       const float* mono = nullptr, int samples = 0, int first = 0, bool isolated = false);
 std::vector<float> resynthesize(const float* audio, int frames, int channels, int rate, int hop,
                                 int origin, const float* f0, const float* cents, const float* formant, int count);
 float cepstralProminence(const float* magnitudes, int bins, int sampleRate, float hz);

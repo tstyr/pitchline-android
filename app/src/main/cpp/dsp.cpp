@@ -266,40 +266,83 @@ std::vector<PitchEstimate> trackPitch(const float* audio, int frames, int channe
     return output;
 }
 
+namespace {
+constexpr int rmvpeRate = 16000;
+constexpr int rmvpeHop = 160;
+
+float periodicityAt(const float* mono, int samples, int center, float hz) {
+    if (!mono || hz <= 0) return 0;
+    const float period = rmvpeRate / hz;
+    const int width = std::clamp(static_cast<int>(1.5f * period), 320, 480);
+    const int lo = std::max(2, static_cast<int>(std::floor(period * 0.975f)));
+    const int hi = static_cast<int>(std::ceil(period * 1.025f));
+    float best = 0;
+    for (int lag = lo; lag <= hi; ++lag) {
+        const int left = center - (width + lag) / 2;
+        const int end = std::min(left + width, samples - lag);
+        const int start = std::max(0, left);
+        const int count = end - start;
+        if (count < width / 2) continue;
+
+        float a = 0, b = 0, aa = 0, bb = 0, ab = 0;
+        for (int i = start; i < end; ++i) {
+            const float x = mono[i], y = mono[i + lag];
+            a += x;
+            b += y;
+            aa += x * x;
+            bb += y * y;
+            ab += x * y;
+        }
+        // Remove DC so that offset or near-silence cannot look periodic.
+        const float variance = (aa - a * a / count) * (bb - b * b / count);
+        if (variance > 1e-16f && aa > a * a / count && bb > b * b / count) {
+            best = std::max(best, (ab - a * b / count) / std::sqrt(variance));
+        }
+    }
+    return std::min(1.f, best);
+}
+}
+
 std::vector<PitchEstimate> trackSalience(const float* salience, const float* overlap, int overlapFrames,
-                                       const float* rms, int frames, bool strict, const float* mono, int samples, int first) {
+                                       const float* rms, int frames, bool strict, const float* mono, int samples, int first, bool isolated) {
     constexpr int states = 5;
     constexpr float missing = 1e6f;
     struct Candidate {
         float cents = 0;
         float score = 0;
+        float periodicity = 0;
+        float evidence = 0;
     };
     const auto decode = [](const float* activations, int peak) {
         float weight = 0, sum = 0;
-        for (int offset = -4; offset <= 4; ++offset) {
-            const int bin = std::clamp(peak + offset, 0, rmvpeBins - 1);
+        for (int bin = std::max(0, peak - 4); bin <= std::min(rmvpeBins - 1, peak + 4); ++bin) {
             const float activation = std::max(0.f, activations[bin]);
             weight += activation;
             sum += activation * bin;
         }
         return Candidate{1997.3794f + 20 * (weight > 0 ? sum / weight : peak), activations[peak]};
     };
-    const auto pitch = [](Candidate candidate, float minimum) -> Pitch {
-        return {candidate.score >= minimum ? 10 * std::exp2(candidate.cents / 1200) : 0, candidate.score};
-    };
+    const auto hz = [](float cents) { return 10 * std::exp2(cents / 1200); };
     std::vector<PitchEstimate> result(frames);
     if (frames == 0) return result;
     // Strong periodicity can recover weak model activations for a known isolated vocal.
     // Leave it disabled for a mix, where a pitched instrument is also periodic.
-    const auto periodic = mono ? trackPitch(mono, samples, 1, 16000, 160, first, frames, true)
-                               : std::vector<PitchEstimate>{};
+    const auto periodic = isolated && mono ? trackPitch(mono, samples, 1, rmvpeRate, rmvpeHop, first, frames, true)
+                                          : std::vector<PitchEstimate>{};
+    std::vector<float> detail(mono ? samples : 0);
+    for (int i = 2; i < static_cast<int>(detail.size()); ++i) detail[i] = mono[i] - mono[i - 2];
+    std::vector<float> levels(rms, rms + frames);
+    std::sort(levels.begin(), levels.end());
+    const float noise = std::min(levels[frames / 5], 0.20f * levels[frames * 4 / 5]);
     std::vector<std::array<Candidate, states>> candidates(frames);
+    std::vector<Candidate> dominant(frames);
     std::vector<std::array<int, states>> history(frames);
     std::array<float, states> costs{}, next{};
     for (int frame = 0; frame < frames; ++frame) {
         const auto* raw = salience + frame * rmvpeBins;
         const int peak = std::max_element(raw, raw + rmvpeBins) - raw;
-        result[frame].raw = pitch(decode(raw, peak), 0.12f);
+        const auto model = decode(raw, peak);
+        result[frame].raw = {model.score >= 0.12f ? hz(model.cents) : 0, model.score};
         std::array<float, rmvpeBins> mixed;
         const float* scores = raw;
         if (frame < overlapFrames) {
@@ -333,15 +376,72 @@ std::vector<PitchEstimate> trackSalience(const float* salience, const float* ove
                 add({1200 * std::log2(center.hz / 10), 0.53f});
             }
         }
-        const float power = std::max(rms[frame], frame > 0 ? rms[frame - 1] : 0.f);
-        const float threshold = (strict ? 0.39f : 0.37f) + (power < 0.00012f ? 0.08f : 0.f);
+        const float level = std::max(rms[frame], frame > 0 ? rms[frame - 1] : 0.f);
+        const float quiet = std::clamp(1 - level / std::max(0.00012f, 2.2f * noise), 0.f, 1.f);
+        for (int state = 1; state < states; ++state) {
+            auto& candidate = row[state];
+            if (candidate.score == 0 || level < 0.000012f) continue;
+            candidate.periodicity = periodicityAt(mono, samples, first + frame * rmvpeHop, hz(candidate.cents));
+            // Periodic accompaniment can compete with the singer. Treat low periodicity as
+            // evidence against ambiguous model peaks, while allowing strong RMVPE detections.
+            const float required = 0.30f + 0.55f * std::max(0.f, 0.72f - candidate.score) + 0.16f * quiet;
+            float support = candidate.periodicity;
+            if (mono && support < 0.65f) {
+                // A quiet voice can be periodic above a louder, low-pitched accompaniment.
+                // Keep the broadband measure for octave decisions.
+                const float upper = periodicityAt(detail.data(), samples, first + frame * rmvpeHop, hz(candidate.cents));
+                support = std::max(support, upper - 0.08f);
+            }
+            if (mono && candidate.score < 0.72f + 0.08f * quiet && support < required) continue;
+            candidate.evidence = mono ? std::clamp(candidate.score + 0.08f * (support - 0.65f)
+                        - 0.08f * quiet * (1 - candidate.periodicity), 0.f, 1.f) : candidate.score;
+        }
+        dominant[frame] = row[1];
+    }
+    if (mono) {
+        // Repair short octave excursions only when both sides support the same octave
+        // and the alternate period is present in this frame's audio.
+        for (int frame = 0; frame < frames; ++frame) {
+            const auto current = dominant[frame];
+            if (current.evidence == 0) continue;
+            const auto anchor = [&](int direction) {
+                for (int step = 1; step <= 8; ++step) {
+                    const int at = frame + step * direction;
+                    const int next = at + direction;
+                    if (next < 0 || next >= frames) break;
+                    const auto a = dominant[at], b = dominant[next];
+                    const float jump = std::abs(a.cents - current.cents);
+                    if (jump >= 1100 && jump <= 1300 && a.evidence > 0 && b.evidence > 0 &&
+                        a.periodicity >= 0.65f && b.periodicity >= 0.65f &&
+                        a.score >= 0.62f && b.score >= 0.62f && std::abs(a.cents - b.cents) <= 85) {
+                        return Candidate{0.5f * (a.cents + b.cents), 0.5f * (a.score + b.score)};
+                    }
+                }
+                return Candidate{};
+            };
+            const auto before = anchor(-1), after = anchor(1);
+            if (before.score == 0 || after.score == 0 || std::abs(before.cents - after.cents) > 100 ||
+                current.score + 0.035f >= 0.5f * (before.score + after.score)) continue;
+            const bool raise = before.cents > current.cents;
+            const float corrected = current.cents + (raise ? 1200 : -1200);
+            const float alternate = periodicityAt(mono, samples, first + frame * rmvpeHop, hz(corrected));
+            // A period also repeats at twice its length. Require stronger evidence
+            // to lower an estimated pitch than to prefer the shorter period.
+            if (alternate < 0.68f || alternate < current.periodicity + (raise ? -0.12f : 0.12f)) continue;
+            auto& row = candidates[frame];
+            row[1] = {corrected, current.score, alternate, current.evidence};
+        }
+    }
+    for (int frame = 0; frame < frames; ++frame) {
+        const auto& row = candidates[frame];
+        const float threshold = strict ? 0.39f : 0.37f;
         for (int state = 0; state < states; ++state) {
             auto& predecessor = history[frame][state];
-            if (state != 0 && (power < 0.000012f || row[state].score == 0)) {
+            if (state != 0 && row[state].evidence == 0) {
                 next[state] = missing;
                 continue;
             }
-            const float emission = state == 0 ? 0 : threshold - row[state].score;
+            const float emission = state == 0 ? 0 : threshold - row[state].evidence;
             if (frame == 0) {
                 next[state] = emission;
                 continue;
@@ -354,7 +454,13 @@ std::vector<PitchEstimate> trackSalience(const float* salience, const float* ove
                 } else if (state != 0) {
                     const float jump = std::abs(row[state].cents - candidates[frame - 1][previous].cents);
                     transition = std::min(0.38f, std::max(0.f, jump - 75) * 0.00048f);
-                    if (jump > 1060 && jump < 1340) transition += strict ? 0.26f : 0.22f;
+                    if (jump > 1060 && jump < 1340) {
+                        const auto left = candidates[frame - 1][previous];
+                        const auto right = row[state];
+                        const float support = std::min({left.score, left.periodicity, right.score, right.periodicity});
+                        const float reliable = std::clamp((support - 0.70f) / 0.20f, 0.f, 1.f);
+                        transition += (strict ? 0.26f : 0.22f) * (1 - 0.65f * reliable);
+                    }
                 }
                 const float cost = costs[previous] + transition + emission;
                 if (cost < next[state]) {
@@ -367,8 +473,27 @@ std::vector<PitchEstimate> trackSalience(const float* salience, const float* ove
     }
     int state = std::min_element(costs.begin(), costs.end()) - costs.begin();
     for (int frame = frames - 1; frame >= 0; --frame) {
-        if (state != 0) result[frame].selected = pitch(candidates[frame][state], 0.16f);
+        candidates[frame][0] = candidates[frame][state];
         state = history[frame][state];
+    }
+    for (int start = 0; start < frames;) {
+        if (candidates[start][0].evidence == 0) {
+            ++start;
+            continue;
+        }
+        int end = start + 1;
+        while (end < frames && candidates[end][0].evidence > 0) ++end;
+        const bool isolatedWeak = mono && end - start <= 2 &&
+            std::all_of(candidates.begin() + start, candidates.begin() + end, [](const auto& row) {
+                return row[0].score < 0.72f && row[0].periodicity < 0.78f;
+            });
+        if (!isolatedWeak) {
+            for (int frame = start; frame < end; ++frame) {
+                const auto chosen = candidates[frame][0];
+                result[frame].selected = {hz(chosen.cents), chosen.evidence};
+            }
+        }
+        start = end;
     }
     return result;
 }

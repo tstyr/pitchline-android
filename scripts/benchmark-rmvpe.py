@@ -108,9 +108,9 @@ def tracked(lib, session, pcm, rate, audio, strict, isolated):
         at = np.floor(np.arange(left, right) * rate / (100 * hop) + .5).astype(int)
         envelope = rms[np.minimum(at, len(rms) - 1)]
         pitches = np.empty(right - left, dtype=np.float32)
-        pointer = block.ctypes.data_as(ctypes.c_void_p) if isolated else None
+        pointer = block.ctypes.data_as(ctypes.c_void_p)
         lib.rmvpe_track(scores, earlier, len(earlier), envelope, len(pitches), strict, pitches,
-                        pointer, len(block), (left - origin) * HOP)
+                        pointer, len(block), (left - origin) * HOP, isolated)
         output[first:end] = pitches[first - left:end - left]
         if end < count:
             earlier = scores[end - 12 - left:]
@@ -166,7 +166,7 @@ def run(args):
     lib.estimate.argtypes = [PCM, ctypes.c_int, ctypes.c_int, ctypes.c_int, PCM]
     lib.rmvpe_resample.argtypes = [PCM, ctypes.c_int, ctypes.c_int, ctypes.c_int, PCM]
     lib.rmvpe_track.argtypes = [PCM, PCM, ctypes.c_int, PCM, ctypes.c_int, ctypes.c_bool, PCM,
-                                ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+                                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_bool]
     for name in ["estimate", "rmvpe_resample", "rmvpe_track"]:
         getattr(lib, name).restype = None
     started = time.perf_counter()

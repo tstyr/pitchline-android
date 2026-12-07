@@ -426,10 +426,53 @@ void neuralPitchTracking() {
             "Overlapping chunks support the same pitch without replacing the raw estimate");
 }
 
+void neuralAcousticEvidence() {
+    constexpr int frames = 120, hop = 160, bins = pitchline::rmvpeBins;
+    std::vector<float> audio(frames * hop);
+    std::vector<float> salience(frames * bins);
+    std::vector<float> rms(frames);
+    const auto peak = [&](int frame, float hz, float score) {
+        const int bin = std::lround((1200 * std::log2(hz / 10) - 1997.3794) / 20);
+        salience[frame * bins + bin] = score;
+    };
+    std::mt19937 rng(7493);
+    std::uniform_real_distribution<float> noise(-1, 1);
+    for (int f = 0; f < frames; ++f) {
+        const bool firstNote = f < 34;
+        const bool highNote = f >= 44 && f < 70;
+        const bool softNote = f >= 82 && f < 101;
+        const float hz = firstNote ? 226 : highNote ? 552 : 310;
+        for (int j = 0; j < hop; ++j) {
+            const int i = f * hop + j;
+            audio[i] = firstNote || highNote || softNote
+                ? (softNote ? 0.00012f : 0.06f) * std::sin(6.2831853f * hz * i / 16000)
+                : (f < 44 ? 0.05f : 0.00008f) * noise(rng);
+            rms[f] += audio[i] * audio[i];
+        }
+        rms[f] = std::sqrt(rms[f] / hop);
+        if (firstNote && f >= 12 && f <= 16) peak(f, 113, .64f);
+        else if (firstNote || highNote || softNote) peak(f, hz, .94f);
+        else if (f == 108 || (f >= 34 && f < 44)) peak(f, 226, .55f);
+    }
+    const auto pitch = pitchline::trackSalience(salience.data(), nullptr, 0, rms.data(), frames, false,
+                                                audio.data(), static_cast<int>(audio.size()), 0);
+    for (int f = 12; f <= 16; ++f) {
+        require(pitch[f].raw.hz < 120 && std::abs(pitch[f].selected.hz - 226) < 4,
+                "Acoustic support and compatible neighbors repair a short model octave error");
+    }
+    for (int f = 36; f < 43; ++f) {
+        require(pitch[f].selected.hz == 0, "A loud unpitched interval interrupts the track");
+    }
+    require(std::abs(pitch[55].selected.hz - 552) < 5, "A supported high note survives the jump");
+    require(std::abs(pitch[90].selected.hz - 310) < 4, "A very quiet periodic note remains voiced");
+    require(pitch[108].raw.hz > 200 && pitch[108].selected.hz == 0, "An isolated weak candidate in low RMS noise is rejected");
+}
+
 int main() {
     tracking();
     multiCandidateTracking();
     neuralPitchTracking();
+    neuralAcousticEvidence();
     editing();
     formants();
     signalChain();

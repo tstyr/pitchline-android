@@ -39,8 +39,8 @@ extern "C" void estimate(const float* audio, int frames, int rate, int engine, f
 }
 
 extern "C" void rmvpe_track(const float* scores, const float* earlier, int overlap, const float* rms,
-                            int count, bool strict, float* hz, const float* audio, int samples, int first) {
-    const auto pitch = pitchline::trackSalience(scores, earlier, overlap, rms, count, strict, audio, samples, first);
+                            int count, bool strict, float* hz, const float* audio, int samples, int first, bool isolated) {
+    const auto pitch = pitchline::trackSalience(scores, earlier, overlap, rms, count, strict, audio, samples, first, isolated);
     for (int i = 0; i < count; ++i) hz[i] = pitch[i].selected.hz;
 }
 
