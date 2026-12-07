@@ -374,14 +374,14 @@ private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel 
             MidiImportDialog(pending, !locked, model::closeMidi) { model.addMidi(pending, it) }
         }
         val editor = session.editor
-        if (session.pendingImport != null) ImportDialog(model::dismissImport) { mode ->
+        if (session.pendingImport != null) ImportDialog(session.prefs.pitchProfile, model.hasRmvpe(), model::dismissImport) { mode, isolated ->
             if (mode != null && Build.VERSION.SDK_INT >= 33 &&
                 androidx.core.content.ContextCompat.checkSelfPermission(model.getApplication(), Manifest.permission.POST_NOTIFICATIONS)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 requestedImport = true
                 requestedModel = mode
                 notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else model.confirmImport(mode)
+            } else model.confirmImport(mode, isolated)
         }
         when (dialog) {
             "settings" -> SettingsDialog(session.prefs, model, !locked, { dialog = "" }, { dialog = "separate" },
@@ -389,7 +389,7 @@ private fun Pitchline(model: MainModel = viewModel(), vocal: VocalPracticeModel 
                     dialog = ""
                     backup.launch(current.project.name.substringBeforeLast('.') + ".pitchline.zip")
                 } })
-            "separate" -> SeparationDialog(editor, model, !locked, { dialog = "" }) { mode, only ->
+            "separate" -> SeparationDialog(editor, model, session.prefs.pitchProfile, !locked, { dialog = "" }) { mode, only ->
                 dialog = ""
                 if (Build.VERSION.SDK_INT >= 33 &&
                     androidx.core.content.ContextCompat.checkSelfPermission(model.getApplication(), Manifest.permission.POST_NOTIFICATIONS)
@@ -529,7 +529,13 @@ private fun androidx.compose.foundation.layout.ColumnScope.Editor(
             Label(project.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val audio = project.info
             val tempo = if (analysis.bpm > 0f) " · ≈${analysis.bpm.roundToInt()} BPM" else ""
-            Mono("${timeLabel(audio.seconds)}  ·  ${(audio.rate / 1000f).toString().removeSuffix(".0")} kHz  ·  ${audio.channels}ch$tempo",
+            val source = when {
+                project.activeStems != null -> "分離ボーカル"
+                project.isolatedVocal -> "ボーカル単体"
+                else -> "読み込み音源"
+            }
+            val visibleEngine = if (mode == StudioMode.ANALYSIS) editor.inspection?.engine ?: analysis.engine else analysis.engine
+            Mono("$source  ·  ${visibleEngine.label}  ·  ${timeLabel(audio.seconds)}$tempo",
                 color = dim, size = 10)
         }
         if (!fullscreen) Box {
@@ -778,6 +784,16 @@ private fun SettingsDialog(
     AlertDialog(onDismissRequest = close, title = { Label("設定") }, confirmButton = { TextButton(close) { Label("閉じる") } },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                MenuField("音程解析", prefs.pitchProfile.label, PitchProfile.entries, PitchProfile::label) {
+                    model.settings(prefs.copy(pitchProfile = it))
+                }
+                Label(prefs.pitchProfile.description, fontSize = 12.sp, color = dim)
+                if (!model.hasRmvpe()) {
+                    TextButton(onClick = model::downloadRmvpe, enabled = unlocked) { Label("RMVPEモデルを取得（約186 MB）") }
+                } else {
+                    Label("RMVPEモデル利用可 · オフライン解析", fontSize = 12.sp, color = dim)
+                }
+                Divider()
                 SettingSwitch("高品質プレビュー", prefs.highQuality) { model.settings(prefs.copy(highQuality = it)) }
                 MenuField("再生バッファ", "${prefs.bufferMs} ms", listOf(40, 80, 160, 240), { "$it ms" }) {
                     model.settings(prefs.copy(bufferMs = it))
@@ -792,7 +808,7 @@ private fun SettingsDialog(
                 Divider()
                 if (backup != null) TextButton(backup, enabled = unlocked) { Label("プロジェクトをバックアップ") }
                 TextButton(models, enabled = unlocked) { Label("分離モデル管理") }
-                TextButton(onClick = model::deleteRmvpe, enabled = unlocked && model.hasRmvpe()) { Label("AI解析モデルを削除") }
+                TextButton(onClick = model::deleteRmvpe, enabled = unlocked && model.hasInstalledRmvpe()) { Label("展開・取得済みのRMVPEモデルを削除") }
                 TextButton(onClick = model::clearRenders, enabled = unlocked) { Label("プレビューキャッシュを削除") }
             }
         }, containerColor = panel)
@@ -807,14 +823,19 @@ fun SettingSwitch(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
 }
 
 @Composable
-private fun ImportDialog(close: () -> Unit, start: (SeparationMode?) -> Unit) {
-    var mode by rememberSaveable { mutableStateOf<SeparationMode?>(SeparationMode.STANDARD) }
+private fun ImportDialog(profile: PitchProfile, hasRmvpe: Boolean, close: () -> Unit, start: (SeparationMode?, Boolean) -> Unit) {
+    var mode by rememberSaveable(profile) {
+        mutableStateOf<SeparationMode?>(if (profile == PitchProfile.MAXIMUM) SeparationMode.HIGH else SeparationMode.STANDARD)
+    }
+    var isolated by rememberSaveable { mutableStateOf(false) }
     AlertDialog(onDismissRequest = close, title = { Label("解析前にボーカルを分離しますか？") }, containerColor = panel,
-        confirmButton = { Button({ start(mode) }, modifier = Modifier.testTag("import-start"), shape = shape) {
+        confirmButton = { Button({ start(mode, mode == null && isolated) }, modifier = Modifier.testTag("import-start"), shape = shape) {
             Label(if (mode == null) "そのまま解析" else "分離してから解析")
         } }, dismissButton = { TextButton(close) { Label("キャンセル") } }, text = {
             Column {
-                Label("伴奏入りの曲は、ボーカルを分離してから音程を解析します。", fontSize = 13.sp, color = dim)
+                val engine = if (profile.engine.usesRmvpe && !hasRmvpe) "YIN（RMVPEモデルは設定から取得）"
+                    else profile.engine.label
+                Label("${profile.label} · $engine", fontSize = 13.sp, color = dim)
                 (listOf<SeparationMode?>(SeparationMode.STANDARD, SeparationMode.HIGH, null)).forEach { option ->
                     Row(Modifier.fillMaxWidth().clickable { mode = option }.testTag("import-${option?.key ?: "original"}")
                         .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -827,15 +848,19 @@ private fun ImportDialog(close: () -> Unit, start: (SeparationMode?) -> Unit) {
                     }
                 }
                 if (mode != null) Label("初回はモデルを約36 MB取得します。", fontSize = 12.sp, color = dim)
+                else SettingSwitch("ボーカル単体", isolated) { isolated = it }
             }
         })
 }
 
 @Composable
 private fun SeparationDialog(
-    editor: EditorState?, model: MainModel, enabled: Boolean, close: () -> Unit, start: (SeparationMode, Boolean) -> Unit,
+    editor: EditorState?, model: MainModel, profile: PitchProfile, enabled: Boolean, close: () -> Unit,
+    start: (SeparationMode, Boolean) -> Unit,
 ) {
-    var mode by rememberSaveable { mutableStateOf(SeparationMode.STANDARD) }
+    var mode by rememberSaveable(profile) {
+        mutableStateOf(if (profile == PitchProfile.MAXIMUM) SeparationMode.HIGH else SeparationMode.STANDARD)
+    }
     val cached = editor?.project?.stems?.containsKey(mode.key) == true
     val downloaded = model.hasModel(mode)
     AlertDialog(onDismissRequest = close, title = { Label("ボーカル分離") }, containerColor = panel,

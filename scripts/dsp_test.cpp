@@ -396,9 +396,40 @@ void signalChain() {
 }
 }
 
+void neuralPitchTracking() {
+    constexpr int frames = 86;
+    constexpr int bins = pitchline::rmvpeBins;
+    std::vector<float> salience(frames * bins);
+    std::vector<float> rms(frames, 0.04f);
+    for (int i = 0; i < frames; ++i) {
+        salience[i * bins + (i < 36 ? 166 : 226)] = .92f;
+    }
+    salience[14 * bins + 166] = .57f;
+    salience[14 * bins + 226] = .99f;
+    for (int i = 52; i < 64; ++i) rms[i] = 0;
+    std::fill(salience.begin() + 71 * bins, salience.end(), 0.f);
+    salience[76 * bins + 226] = .44f;
+
+    const auto pitch = pitchline::trackSalience(salience.data(), nullptr, 0, rms.data(), frames, false);
+    require(pitch[14].raw.hz > 400 && pitch[14].selected.hz < 240 && pitch[14].selected.hz > 200,
+            "Coherent alternative prevents octave errors without modifying raw salience");
+    require(pitch[38].selected.hz > 400 && pitch[45].selected.hz > 400, "Track a sustained octave jump");
+    for (int i = 53; i < 64; ++i) {
+        require(pitch[i].raw.hz > 400 && pitch[i].selected.hz == 0, "Silence is not artificially interpolated");
+    }
+    require(pitch[76].raw.hz > 400 && pitch[76].selected.hz == 0, "An isolated weak salience peak is rejected");
+
+    std::vector<float> earlier(24 * bins);
+    for (int i = 0; i < 24; ++i) earlier[i * bins + 166] = .95f;
+    const auto blended = pitchline::trackSalience(salience.data(), earlier.data(), 24, rms.data(), frames, true);
+    require(blended[14].raw.hz > 400 && blended[14].selected.hz > 200 && blended[14].selected.hz < 240,
+            "Overlapping chunks support the same pitch without replacing the raw estimate");
+}
+
 int main() {
     tracking();
     multiCandidateTracking();
+    neuralPitchTracking();
     editing();
     formants();
     signalChain();

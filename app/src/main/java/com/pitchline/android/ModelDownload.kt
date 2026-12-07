@@ -3,6 +3,7 @@ package com.pitchline.android
 import kotlinx.coroutines.*
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
@@ -19,7 +20,6 @@ class ModelDownload(
     private val deadlineMs: Long = 90_000,
 ) {
     suspend fun fetch(url: String, destination: File, bytes: Long, checksum: String, report: (ModelProgress) -> Unit) {
-        val partial = File(destination.parentFile, "${destination.name}.part")
         val active = AtomicReference<HttpURLConnection?>()
         try {
             val completed = withTimeoutOrNull(deadlineMs) {
@@ -53,28 +53,9 @@ class ModelDownload(
                                     break
                                 }
                             }
-                            val hash = MessageDigest.getInstance("SHA-256")
-                            connection.inputStream.use { input -> partial.outputStream().buffered().use { output ->
-                                val buffer = ByteArray(65_536)
-                                var total = 0L
-                                report(ModelProgress("モデルを取得中", 0f))
-                                while (true) {
-                                    context.ensureActive()
-                                    val count = input.read(buffer)
-                                    if (count < 0) break
-                                    total += count
-                                    require(total <= bytes) { "モデルのサイズが一致しません" }
-                                    hash.update(buffer, 0, count)
-                                    output.write(buffer, 0, count)
-                                    report(ModelProgress("モデルを取得中", total.toFloat() / bytes))
-                                }
-                                report(ModelProgress("モデルの SHA-256 を検証中"))
-                                require(total == bytes && hash.digest().joinToString("") { "%02x".format(it) } == checksum) {
-                                    "モデルの SHA-256 が一致しません"
-                                }
-                            } }
-                            context.ensureActive()
-                            Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                            connection.inputStream.use { input ->
+                                storeVerifiedModel(input, destination, bytes, checksum, "モデルを取得中", report) { context.ensureActive() }
+                            }
                         }
                     } finally { disconnect.cancelAndJoin() }
                 }
@@ -83,7 +64,40 @@ class ModelDownload(
             if (completed == null) throw SocketTimeoutException("モデル取得が ${deadlineMs / 1000} 秒を超えました")
         } finally {
             active.get()?.disconnect()
-            partial.delete()
         }
+    }
+}
+
+
+internal fun storeVerifiedModel(
+    input: InputStream, destination: File, bytes: Long, checksum: String, stage: String,
+    report: (ModelProgress) -> Unit, ensureActive: () -> Unit,
+) {
+    val partial = File(destination.parentFile, "${destination.name}.part")
+    try {
+        val hash = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(65_536)
+        var total = 0L
+        report(ModelProgress(stage, 0f))
+        partial.outputStream().buffered().use { output ->
+            while (true) {
+                ensureActive()
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                require(total <= bytes) { "モデルのサイズが一致しません" }
+                hash.update(buffer, 0, count)
+                output.write(buffer, 0, count)
+                report(ModelProgress(stage, total.toFloat() / bytes))
+            }
+        }
+        report(ModelProgress("モデルの SHA-256 を検証中"))
+        require(total == bytes && hash.digest().joinToString("") { "%02x".format(it) } == checksum) {
+            "モデルの SHA-256 が一致しません"
+        }
+        ensureActive()
+        Files.move(partial.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    } finally {
+        partial.delete()
     }
 }

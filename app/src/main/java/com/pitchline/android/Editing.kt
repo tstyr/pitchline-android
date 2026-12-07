@@ -76,7 +76,10 @@ enum class ScaleMode(val label: String, val intervals: Set<Int>) {
 }
 
 enum class PitchEngine(val label: String) {
-    LEGACY("従来 YIN"), FAST("高速 YIN"), PRECISE("高精度 YIN・Viterbi"), RMVPE("AI・RMVPE β"),
+    LEGACY("従来 YIN"), FAST("高速 YIN"), PRECISE("YIN・Viterbi"), RMVPE("RMVPE"),
+    RMVPE_HQ("RMVPE・追跡強化");
+
+    val usesRmvpe get() = this == RMVPE || this == RMVPE_HQ
 }
 
 data class Analysis(
@@ -96,16 +99,35 @@ data class Target(val cents: FloatArray, val formant: FloatArray, val midi: Floa
 fun midi(hz: Float): Float = (69 + 12 * log2(hz / 440.0)).toFloat()
 fun frequency(midi: Float): Float = (440 * exp((midi - 69) * ln(2.0) / 12.0)).toFloat()
 
-fun segment(analysis: Analysis): List<Note> {
+fun segment(analysis: Analysis, rate: Int): List<Note> {
     val pitch = analysis.f0
     val result = mutableListOf<Note>()
     val voiced = FloatArray(pitch.size) { if (pitch[it] > 0f) midi(pitch[it]) else Float.NaN }
+    val framesPerSecond = rate.toDouble() / analysis.hop
+    val minimum = (0.055 * framesPerSecond).roundToInt().coerceAtLeast(3)
+    val stable = (0.045 * framesPerSecond).roundToInt().coerceAtLeast(3)
+    val gap = (0.025 * framesPerSecond).roundToInt().coerceAtLeast(1)
     var start = 0
     fun add(end: Int) {
-        if (end - start >= 5) {
+        if (end - start >= minimum) {
             val sorted = (start until end).mapNotNull { voiced[it].takeIf(Float::isFinite) }.sorted()
-            if (sorted.size >= 4) result += Note(start.toLong() + 1, start, end, sorted[sorted.size / 2])
+            if (sorted.size >= minimum - 1) result += Note(start.toLong() + 1, start, end, sorted[sorted.size / 2])
         }
+    }
+    fun sustainedJump(index: Int): Boolean {
+        if (index < start + minimum || index + stable > voiced.size ||
+            !(abs(voiced[index] - voiced[index - 1]) >= 0.48f)) return false
+        var before = 0f
+        var after = 0f
+        for (i in 0 until stable) {
+            before += voiced[index - 1 - i]
+            after += voiced[index + i]
+        }
+        before /= stable
+        after /= stable
+        return abs(after - before) >= 1.2f &&
+            (index - stable until index).all { abs(voiced[it] - before) <= 0.78f } &&
+            (index until index + stable).all { abs(voiced[it] - after) <= 0.78f }
     }
     while (start < pitch.size) {
         if (pitch[start] <= 0f) {
@@ -115,17 +137,13 @@ fun segment(analysis: Analysis): List<Note> {
         var end = start + 1
         while (end < pitch.size) {
             if (pitch[end] <= 0f) {
-                val next = (end + 1..minOf(end + 2, pitch.lastIndex)).firstOrNull { pitch[it] > 0f }
+                val next = (end + 1..minOf(end + gap, pitch.lastIndex)).firstOrNull { pitch[it] > 0f }
                 if (next == null || end < start + 3 || abs(voiced[next] - voiced[end - 1]) > 0.42f ||
                     next == pitch.lastIndex || pitch[next + 1] <= 0f || abs(voiced[next + 1] - voiced[next]) > 0.45f) break
                 end = next + 1
                 continue
             }
-            if (end >= start + 5 && end + 2 < pitch.size && pitch[end + 1] > 0f && pitch[end + 2] > 0f) {
-                val before = (voiced[end - 3] + voiced[end - 2] + voiced[end - 1]) / 3
-                val after = (voiced[end] + voiced[end + 1] + voiced[end + 2]) / 3
-                if (before.isFinite() && abs(after - before) >= 1.2f && abs(voiced[end] - voiced[end - 1]) >= 0.48f) break
-            }
+            if (sustainedJump(end)) break
             end++
         }
         add(end)

@@ -59,6 +59,11 @@ data class Viewport(val left: Float, val top: Float, val pixelsPerSecond: Float,
     fun pitch(y: Float, timeline: Float) = top - (y - timeline) / rowHeight + 0.5f
 }
 
+private class RollPaths {
+    var viewport: Viewport? = null
+    val series = mutableMapOf<String, Path>()
+}
+
 @Composable
 fun rememberRollViewport(project: Project): MutableState<Viewport?> = rememberSaveable(
     project.id, project.analysisKey,
@@ -137,6 +142,8 @@ fun PianoRoll(
     val tileStep = (visibleSpan / 8).coerceAtLeast(0.04f)
     val tile = SpectrogramTile(floor(visibleStart / tileStep).toDouble() * tileStep,
         visibleSpan.toDouble() + tileStep, visiblePixels.toInt().coerceIn(100, 420))
+    val paths = remember(primary, analysis, editor.trackAnalyses, editor.comparison, chosen, target, graph,
+        canvasSize, compact, wave, showRaw, keyAdjusted) { RollPaths() }
     val chosenClock = chosen?.sync(project.analysisKey)
     val spectrum by produceState<SpectrogramFrame?>(null, graph, project.id, project.analysisKey, tile,
         comparison, editor.comparison.baseVisible, chosen?.id, chosen?.visible, chosen?.color, chosenClock) {
@@ -406,54 +413,58 @@ fun PianoRoll(
                         }
                     }
                 }
-                val low = maxOf(0, firstFrame - 1)
-                val high = minOf(analysis.f0.lastIndex, endFrame + 1)
-                val skip = ((high - low) / width).toInt().coerceAtLeast(1)
-                fun series(tint: Color, valueAt: (Int, Double) -> Float, ordinate: (Float) -> Float) {
-                    val path = Path()
-                    var active = false
-                    for (index in low..high step skip) {
-                        val time = index * frameSeconds
-                        val value = valueAt(index, time.toDouble())
-                        if (!value.isFinite()) {
-                            active = false
-                            continue
+                if (paths.viewport != v) {
+                    paths.viewport = v
+                    paths.series.clear()
+                }
+                fun series(
+                    id: String, tint: Color, step: Double, ordinate: (Float) -> Float,
+                    valueAt: (Int, Double) -> Float,
+                ) {
+                    val path = paths.series.getOrPut(id) {
+                        val result = Path()
+                        val low = maxOf(0, floor(v.left / step).toInt() - 1)
+                        val high = minOf(ceil(duration / step).toInt(), ceil(right / step).toInt() + 1)
+                        val bucket = ceil((high - low) / width.toDouble()).toInt().coerceAtLeast(1)
+                        decimateCurve(low, high, bucket, { valueAt(it, it * step) }) { index, value, newRun ->
+                            val xx = x((index * step).toFloat())
+                            val yy = ordinate(value)
+                            if (newRun) {
+                                result.moveTo(xx, yy)
+                                result.lineTo(xx + 0.6f, yy)
+                            } else result.lineTo(xx, yy)
                         }
-                        val xx = x(time)
-                        val yy = ordinate(value)
-                        if (active) path.lineTo(xx, yy) else {
-                            path.moveTo(xx, yy)
-                            path.lineTo(xx + 1f, yy)
-                        }
-                        active = true
+                        result
                     }
                     drawPath(path, tint, style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()))
                 }
+                val primaryStep = primary.hop.toDouble() / project.info.rate
+                val editStep = analysis.hop.toDouble() / project.info.rate
                 fun pitch(hz: Float) = if (hz > 0) midi(hz) else Float.NaN
                 val baseColor = if (comparison) referenceColor else Color(0xFFE4E7EB)
                 val showBase = !comparison || editor.comparison.baseVisible
                 when (graph) {
                     StudioGraph.PITCH -> {
-                        if (showBase) series(baseColor, { _, t -> pitch(primary.pitchAt(t, project.info.rate)) }, ::y)
+                        if (showBase) series("base", baseColor, primaryStep, ::y) { i, _ -> pitch(primary.f0.getOrElse(i) { 0f }) }
                         if (showRaw && mode == StudioMode.ANALYSIS) primary.rawF0?.let { values ->
-                            series(Color(0xFFD7AE78), { i, _ -> pitch(values.getOrElse(i) { 0f }) }, ::y)
+                            series("raw", Color(0xFFD7AE78), primaryStep, ::y) { i, _ -> pitch(values.getOrElse(i) { 0f }) }
                         }
                         if (comparison) {
                             for (track in editor.comparison.tracks.filter(VocalTrack::visible)) {
                                 val trackAnalysis = editor.trackAnalyses[track.id] ?: continue
                                 val sync = track.sync(project.analysisKey)
                                 val keyShift = if (keyAdjusted) (sync.confirmedKeyCents ?: 0) / 100f else 0f
-                                series(Color(track.color), { _, t ->
+                                series(track.id, Color(track.color), 0.004, ::y) { _, t ->
                                     pitch(trackAnalysis.pitchAt(sync.pitchTime(t), track.info.rate)) - keyShift
-                                }, ::y)
+                                }
                             }
                         }
                         if (editable) target?.takeIf { it.changed }?.let { edited ->
-                            series(Color(0xFF68E4CE), { i, _ ->
-                                val value = edited.midi[i]
-                                val source = pitch(analysis.f0[i])
-                                if (abs(value - source) >= 0.002f || edited.formant[i] != 0f) value else Float.NaN
-                            }, ::y)
+                            series("target", Color(0xFF68E4CE), editStep, ::y) { i, _ ->
+                                val value = edited.midi.getOrElse(i) { Float.NaN }
+                                val source = pitch(analysis.f0.getOrElse(i) { 0f })
+                                if (value.isFinite() && (abs(value - source) >= 0.002f || edited.formant[i] != 0f)) value else Float.NaN
+                            }
                         }
                     }
                     StudioGraph.ERROR -> {
@@ -468,10 +479,10 @@ fun PianoRoll(
                         val take = chosen?.let { editor.trackAnalyses[it.id] }
                         if (chosen != null && chosen.visible && take != null) {
                             val sync = chosen.sync(project.analysisKey)
-                            series(Color(chosen.color), { _, t ->
+                            series(chosen.id, Color(chosen.color), 0.004, ::ordinate) { _, t ->
                                 100 * (pitch(take.pitchAt(sync.pitchTime(t), chosen.info.rate)) -
                                     pitch(primary.pitchAt(t, project.info.rate))) - if (keyAdjusted) sync.confirmedKeyCents ?: 0 else 0
-                            }, ::ordinate)
+                            }
                         }
                     }
                     StudioGraph.SPECTROGRAM -> Unit
@@ -488,11 +499,13 @@ fun PianoRoll(
                                 else (1f + log10(value.coerceAtLeast(0.0001f)) / 4f).coerceIn(0f, 1f)
                             return bottom - scaled * height
                         }
-                        if (showBase) series(baseColor, { _, t -> amplitude(primary, project.info, t) }, ::ordinate)
+                        if (showBase) series("base", baseColor, primaryStep, ::ordinate) { _, t -> amplitude(primary, project.info, t) }
                         if (comparison) for (track in editor.comparison.tracks.filter(VocalTrack::visible)) {
                             val data = editor.trackAnalyses[track.id] ?: continue
                             val sync = track.sync(project.analysisKey)
-                            series(Color(track.color), { _, t -> amplitude(data, track.info, sync.audioTime(t)) }, ::ordinate)
+                            series(track.id, Color(track.color), data.hop.toDouble() / track.info.rate, ::ordinate) { _, t ->
+                                amplitude(data, track.info, sync.audioTime(t))
+                            }
                         }
                         val marks = if (graph == StudioGraph.WAVE) listOf("0", "0.5", "1") else listOf("−80", "−40", "0")
                         marks.forEachIndexed { index, mark ->

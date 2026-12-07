@@ -394,7 +394,7 @@ suspend fun findPracticeRegions(
     }
     finish(referenceInfo.seconds)
     if (pitchConfidence >= 0.42f) {
-        val notes = segment(reference)
+        val notes = segment(reference, referenceInfo.rate)
         val noteStep = reference.hop.toDouble() / referenceInfo.rate
         for ((previous, next) in notes.zipWithNext()) {
             context.ensureActive()

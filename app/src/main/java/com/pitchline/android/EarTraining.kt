@@ -62,7 +62,7 @@ fun practiceSeed(editor: EditorState, region: PracticeRegion): PracticeSeed {
         val end = (clock.audioTime(minOf(editor.project.info.seconds, region.end + 0.20, region.start + 8.0)) / clip)
             .toInt().coerceIn(begin, data.f0.size)
         val notes = data.copy(f0 = data.f0.copyOfRange(begin, end))
-        segment(notes).take(6).map {
+        segment(notes, track.info.rate).take(6).map {
             EarTone((it.center - (clock.confirmedKeyCents ?: 0) / 100f).roundToInt().toFloat(), ((it.end - it.start) * clip).coerceIn(0.18, 0.65))
         }
     }.orEmpty()

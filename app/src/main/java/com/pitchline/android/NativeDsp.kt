@@ -7,6 +7,9 @@ object NativeDsp {
     external fun trackPitch(
         input: FloatArray, channels: Int, rate: Int, hop: Int, first: Int, count: Int, precise: Boolean,
     ): FloatArray
+    external fun trackSalience(
+        input: FloatArray, overlap: FloatArray, rms: FloatArray, strict: Boolean, mono: FloatArray?, first: Int,
+    ): FloatArray
     external fun resynthesize(
         input: FloatArray, channels: Int, rate: Int, hop: Int, origin: Int,
         f0: FloatArray, cents: FloatArray, formant: FloatArray,

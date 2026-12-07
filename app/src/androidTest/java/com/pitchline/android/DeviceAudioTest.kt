@@ -1,6 +1,7 @@
 package com.pitchline.android
 
 import android.net.Uri
+import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
@@ -9,7 +10,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.sin
 
 @RunWith(AndroidJUnit4::class)
 class DeviceAudioTest {
@@ -42,7 +45,7 @@ class DeviceAudioTest {
             val input = fixture(directory, "wav")
             val info = AudioImport.decode(context, Uri.fromFile(input), store.original(id)) {}
             val analysis = Processing.analyze(store.original(id), info) {}
-            val original = segment(analysis)
+            val original = segment(analysis, info.rate)
             val edited = original.map { it.copy(controls = Controls(semitones = 1, cents = 50f)) }
             val history = NoteHistory(original).edit(original, edited)
             val project = Project(id, Uri.fromFile(input).toString(), input.name, info, history)
@@ -112,10 +115,81 @@ class DeviceAudioTest {
             val result = analyzeRmvpe(model, source, info) {}
             val elapsed = android.os.SystemClock.elapsedRealtime() - start
             val memory = File("/proc/self/status").useLines { lines -> lines.firstOrNull { it.startsWith("VmHWM") } }
-            android.util.Log.i("PitchlineBenchmark", "RMVPE Android: ${info.seconds} s in ${elapsed} ms, $memory")
+            val warmStart = android.os.SystemClock.elapsedRealtime()
+            val warm = analyzeRmvpe(model, source, info) {}
+            val warmElapsed = android.os.SystemClock.elapsedRealtime() - warmStart
+            android.util.Log.i("PitchlineBenchmark", "RMVPE Android: ${info.seconds} s CPU cold ${elapsed} ms, warm ${warmElapsed} ms, $memory; bundled=${RmvpeModel.bundled(context)}")
             assertEquals(PitchEngine.RMVPE, result.engine)
+            assertEquals(info.rate / 100, result.hop)
+            assertTrue(result.f0.contentEquals(warm.f0))
             assertTrue(result.f0.count { it in 207f..224f } >= 45)
             assertTrue(result.rawConfidence!!.any { it > 0.5f })
+            RmvpeSession.release()
+            if (hasXnnpack()) {
+                val timing = android.os.SystemClock.elapsedRealtime()
+                try {
+                    val alternative = RmvpeSession.create(model, xnnpack = true).use { session ->
+                        trackRmvpe(session, source, info, PitchEngine.RMVPE, false) {}
+                    }
+                    val delta = result.f0.zip(alternative.f0).count { (cpu, xnnpack) -> abs(cpu - xnnpack) > 1f }
+                    android.util.Log.i("PitchlineBenchmark", "XNNPACK with CPU fallback allowed: ${android.os.SystemClock.elapsedRealtime() - timing} ms including setup, $delta frames differing by >1 Hz")
+                } catch (error: Exception) {
+                    android.util.Log.i("PitchlineBenchmark", "XNNPACK could not run RMVPE: $error")
+                }
+            } else android.util.Log.i("PitchlineBenchmark", "XNNPACK is unavailable in this Android ABI")
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun engineProfileHandlesMissingOrUnreadableWeightsAndPreservesThePitchTrack() = runBlocking {
+        val directory = File(context.cacheDir, "rmvpe-fallback-test").apply { mkdirs() }
+        try {
+            val isolated = object : ContextWrapper(context) {
+                override fun getNoBackupFilesDir(): File = directory
+            }
+            val input = fixture(directory, "wav")
+            val pcm = File(directory, "source.pcm")
+            val info = AudioImport.decode(context, Uri.fromFile(input), pcm) {}
+            val fast = analyzeForProfile(isolated, pcm, info, PitchProfile.FAST, false, { _, _ -> })
+            assertEquals(PitchEngine.FAST, fast.engine)
+            val model = File(directory, "pitch-models/rmvpe-scicom-v1.onnx")
+            model.parentFile!!.mkdirs()
+            java.io.RandomAccessFile(model, "rw").use { it.setLength(RmvpeModel.BYTES) }
+            val messages = mutableListOf<String>()
+            val fallback = analyzeForProfile(isolated, pcm, info, PitchProfile.HIGH, false, { _, _ -> }, messages::add)
+            assertEquals(PitchEngine.PRECISE, fallback.engine)
+            assertTrue(messages.isNotEmpty())
+            assertEquals(215f, fallback.pitchAt(.5, info.rate), 2f)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun rmvpePreservesVibratoAcrossAChunkBoundaryAndDoesNotConnectSilence() = runBlocking {
+        val directory = File(context.cacheDir, "rmvpe-boundary-test").apply { mkdirs() }
+        try {
+            val rate = 22050
+            val info = AudioInfo(rate, 2, rate * 5L)
+            val pcm = File(directory, "opposite-phase.pcm")
+            val samples = FloatArray(2 * info.frames.toInt())
+            var phase = 0.0
+            for (i in 0 until info.frames.toInt()) {
+                val time = i.toDouble() / rate
+                val hz = if (time < 3.0) frequency(midi(215f) + .32f * sin(2 * PI * 5.1 * time).toFloat()) else 320f
+                phase += 2 * PI * hz / rate
+                val value = if (time in 2.73..3.05) 0f else (.21 * sin(phase) + .08 * sin(2 * phase)).toFloat()
+                samples[2 * i] = value
+                samples[2 * i + 1] = -value
+            }
+            PcmWriter(pcm).use { it.write(samples) }
+            val result = analyzeRmvpe(RmvpeModel.prepare(context) {}, pcm, info, PitchEngine.RMVPE_HQ, true) {}
+            assertEquals(221, result.hop)
+            assertTrue((187..213).count { result.f0[it] in 207f..223f } >= 24)
+            val extrema = (182..218).map { result.f0[it] }.filter { it > 0 }
+            assertTrue(extrema.max() - extrema.min() >= 4f)
+            assertTrue((281..297).all { result.f0[it] == 0f })
+            assertEquals(320f, result.pitchAt(4.7, rate), 5f)
         } finally {
             directory.deleteRecursively()
         }

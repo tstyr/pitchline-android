@@ -14,10 +14,9 @@ import kotlin.math.sqrt
 object Processing {
     suspend fun analyze(
         file: File, info: AudioInfo, engine: PitchEngine = PitchEngine.PRECISE,
-        detectPitch: Boolean = true, progress: Progress,
+        detectPitch: Boolean = true, hop: Int = (info.rate * 0.012).roundToInt(), progress: Progress,
     ): Analysis {
-        require(engine != PitchEngine.RMVPE || !detectPitch)
-        val hop = (info.rate * 0.012).roundToInt()
+        require(!engine.usesRmvpe || !detectPitch)
         val total = (info.frames + hop - 1) / hop
         require(total in 1..2_000_000) { "解析可能な再生時間を超えています" }
         val count = total.toInt()

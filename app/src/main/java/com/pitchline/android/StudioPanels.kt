@@ -56,14 +56,14 @@ fun AnalysisBar(editor: EditorState, model: MainModel, enabled: Boolean, selecti
         value = withContext(Dispatchers.Default) { summarizePitch(analysis, rate) }
     }
     var show by remember { mutableStateOf(false) }
-    var confirmModel by remember { mutableStateOf(false) }
+    var confirmModel by remember { mutableStateOf<PitchEngine?>(null) }
     var spectrumTime by remember { mutableStateOf<Double?>(null) }
     var phrase by remember { mutableStateOf<MarkedPhrase?>(null) }
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {
             MenuField("F0", analysis.engine.label, PitchEngine.entries, PitchEngine::label) {
                 if (enabled) {
-                    if (it == PitchEngine.RMVPE && !model.canInspectRmvpe()) confirmModel = true
+                    if (it.usesRmvpe && !model.canInspectRmvpe(it)) confirmModel = it
                     else model.inspect(it)
                 }
             }
@@ -83,9 +83,11 @@ fun AnalysisBar(editor: EditorState, model: MainModel, enabled: Boolean, selecti
     }
     phrase?.let { bounds -> PhraseDialog(editor, null, bounds, model) { phrase = null } }
     spectrumTime?.let { time -> SpectrumDialog(editor, null, time, model) { spectrumTime = null } }
-    if (confirmModel) RmvpeConfirmation({ confirmModel = false }) {
-        confirmModel = false
-        model.inspect(PitchEngine.RMVPE)
+    confirmModel?.let { engine ->
+        RmvpeConfirmation({ confirmModel = null }) {
+            confirmModel = null
+            model.inspect(engine)
+        }
     }
     val stats = summary
     if (show && stats != null) {
@@ -97,7 +99,7 @@ fun AnalysisBar(editor: EditorState, model: MainModel, enabled: Boolean, selecti
                     Text("推定最高音  ${formatPitch(stats.highest)}")
                     Text("実用音域（5–95%）  ${formatPitch(stats.practicalLow)} – ${formatPitch(stats.practicalHigh)}")
                     Text("有声  ${timeLabel(stats.voicedSeconds, true)}")
-                    val confidenceLabel = if (analysis.engine == PitchEngine.RMVPE) "AIの有声スコア" else "周期性"
+                    val confidenceLabel = if (analysis.engine.usesRmvpe) "追跡スコア" else "周期性"
                     Text("$confidenceLabel の中央値  ${(stats.medianConfidence * 100).roundToInt()}%")
                     Text("分離・残響・ピッチ補正は推定結果に影響します。")
                 }
@@ -233,7 +235,7 @@ private fun TrackSettings(
     var error by remember { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf(false) }
     var editDetails by remember { mutableStateOf(false) }
-    var confirmModel by remember { mutableStateOf(false) }
+    var confirmModel by remember { mutableStateOf<PitchEngine?>(null) }
     fun saveSync(value: VocalSync) = model.updateTrack(track.id) { it.copy(syncBySource = it.syncBySource + (key to value)) }
     AlertDialog(onDismissRequest = close, title = { Text(track.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         text = {
@@ -265,7 +267,7 @@ private fun TrackSettings(
                     val engine = editor.trackAnalyses[track.id]?.engine ?: PitchEngine.PRECISE
                     MenuField("録音のF0", engine.label, PitchEngine.entries, PitchEngine::label) { selected ->
                         if (enabled && selected != engine) {
-                            if (selected == PitchEngine.RMVPE && !model.canInspectRmvpe(track.id)) confirmModel = true
+                            if (selected.usesRmvpe && !model.canInspectRmvpe(selected, track.id)) confirmModel = selected
                             else { close(); model.inspect(selected, track.id) }
                         }
                     }
@@ -325,9 +327,11 @@ private fun TrackSettings(
                 TextButton(enabled = enabled, onClick = { removing = true }) { Text("トラックを削除") }
             }
         }, confirmButton = { TextButton(close) { Text("閉じる") } })
-    if (confirmModel) RmvpeConfirmation({ confirmModel = false }) {
-        close()
-        model.inspect(PitchEngine.RMVPE, track.id)
+    confirmModel?.let { engine ->
+        RmvpeConfirmation({ confirmModel = null }) {
+            close()
+            model.inspect(engine, track.id)
+        }
     }
     if (editDetails) TakeDetailsDialog(track, { editDetails = false }) { details ->
         model.updateTrack(track.id) { it.copy(details = details) }

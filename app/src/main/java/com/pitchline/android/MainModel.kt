@@ -136,46 +136,16 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(pendingImport = uri) }
     }
     fun dismissImport() { mutable.update { it.copy(pendingImport = null) } }
-    fun confirmImport(mode: SeparationMode?) {
+    fun confirmImport(mode: SeparationMode?, isolatedVocal: Boolean = false) {
         val uri = state.value.pendingImport ?: return
         dismissImport()
-        import(uri, mode)
+        import(uri, mode, isolatedVocal)
     }
 
-    fun import(uri: Uri, mode: SeparationMode? = null) {
+    fun import(uri: Uri, mode: SeparationMode? = null, isolatedVocal: Boolean = false) {
         if (locked()) return
         stopPlayback()
-        if (mode != null) {
-            launchSeparation { SeparationService.import(app, mode, uri) }
-            return
-        }
-        val id = store.newId()
-        work("音声を読み込み中") {
-            val context = currentCoroutineContext()
-            var complete = false
-            try {
-                runCatching { app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-                val name = app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                    ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "音声"
-                val directory = store.directory(id)
-                check(directory.mkdirs())
-                val audio = store.original(id)
-                val info = AudioImport.decode(app, uri, audio) { progress("音声を読み込み中", it) }
-                val analysis = Processing.analyze(audio, info) { progress("音程を解析中", it) }
-                store.writeAnalysis(id, "original", analysis)
-                val project = Project(id, uri.toString(), name, info, NoteHistory(segment(analysis)))
-                context.ensureActive()
-                store.save(project)
-                complete = true
-                withContext(Dispatchers.Main) { setEditor(EditorState(project, analysis)) }
-            } finally {
-                if (!complete) {
-                    store.deleteProject(id)
-                    val inUse = store.recent().any { it.uri == uri.toString() }
-                    if (!inUse) runCatching { app.contentResolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-                }
-            }
-        }
+        launchSeparation("音声の読み込みを準備中") { SeparationService.import(app, mode, uri, isolatedVocal) }
     }
 
     fun open(id: String) = openProject(id, null, false)
@@ -494,9 +464,10 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         stopPlayback()
         work("解析結果を開いています", false) {
             val analysis = if (key == "original" && !next.originalAnalyzed) {
-                Processing.analyze(store.original(next.id), next.info) { progress("原曲の音程を解析中", it) }.also {
+                analyzeForProfile(app, store.original(next.id), next.info, state.value.prefs.pitchProfile,
+                    next.isolatedVocal, ::progress, ::pitchFallback).also {
                     store.writeAnalysis(next.id, "original", it)
-                    next = next.copy(original = NoteHistory(segment(it)), originalAnalyzed = true)
+                    next = next.copy(original = NoteHistory(segment(it, next.info.rate)), originalAnalyzed = true)
                 }
             } else store.readAnalysis(next)
             withContext(Dispatchers.Main) {
@@ -567,18 +538,26 @@ class MainModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-    fun hasRmvpe() = RmvpeModel.downloaded(app)
+    fun hasRmvpe() = RmvpeModel.downloaded(app) || RmvpeModel.bundled(app)
+    fun hasInstalledRmvpe() = RmvpeModel.downloaded(app)
 
-    fun canInspectRmvpe(track: String? = null): Boolean = hasRmvpe() || state.value.editor?.let {
-        store.hasInspection(it.project, PitchEngine.RMVPE, track)
+    fun canInspectRmvpe(engine: PitchEngine, track: String? = null): Boolean = hasRmvpe() || state.value.editor?.let {
+        store.hasInspection(it.project, engine, track) ||
+            (if (track == null) it.analysis.engine else it.trackAnalyses[track]?.engine) == engine
     } == true
 
+    fun downloadRmvpe() {
+        if (!locked()) launchSeparation("RMVPEモデルを準備中") { SeparationService.downloadPitch(app) }
+    }
+
     fun deleteRmvpe() {
-        if (!locked()) {
+        if (!locked()) work("RMVPEモデルを削除中", false) {
             RmvpeModel.delete(app)
-            message("AI解析モデルを削除しました")
+            message("RMVPEモデルを削除しました")
         }
     }
+
+    private fun pitchFallback(reason: String) = message("$reason · YINで解析しました")
 
     fun inspect(engine: PitchEngine, track: String? = null) {
         val editor = state.value.editor ?: return
@@ -644,10 +623,9 @@ class MainModel(application: Application) : AndroidViewModel(application) {
         addComparisonTrack(role, details) { file ->
             val name = title ?: audioName(uri)
             val info = AudioImport.decode(app, uri, file) { progress("トラックを読み込み中", it) }
-            val vocal = role != TrackRole.BACKING
-            val analysis = Processing.analyze(file, info, detectPitch = vocal) {
-                progress(if (vocal) "トラックの音程を解析中" else "伴奏の波形を解析中", it)
-            }
+            val analysis = if (role != TrackRole.BACKING)
+                analyzeForProfile(app, file, info, state.value.prefs.pitchProfile, false, ::progress, ::pitchFallback)
+            else Processing.analyze(file, info, detectPitch = false) { progress("伴奏の波形を解析中", it) }
             PreparedTrack(name, info, analysis)
         }
     }

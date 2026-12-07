@@ -64,6 +64,31 @@ Java_com_pitchline_android_NativeDsp_trackPitch(JNIEnv* env, jobject, jfloatArra
 }
 
 extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_pitchline_android_NativeDsp_trackSalience(JNIEnv* env, jobject, jfloatArray input, jfloatArray earlier,
+                                                  jfloatArray envelope, jboolean strict, jfloatArray wave, jint first) {
+    return run(env, [&] {
+        Floats salience(env, input), overlap(env, earlier), rms(env, envelope);
+        if (salience.length() != rms.length() * pitchline::rmvpeBins ||
+            overlap.length() % pitchline::rmvpeBins || overlap.length() > salience.length()) {
+            throw std::invalid_argument("Invalid RMVPE salience shape");
+        }
+        const int length = overlap.length() / pitchline::rmvpeBins;
+        const auto pitch = [&] {
+            if (!wave) return pitchline::trackSalience(salience.data(), overlap.data(), length, rms.data(), rms.length(), strict);
+            Floats mono(env, wave);
+            return pitchline::trackSalience(salience.data(), overlap.data(), length, rms.data(), rms.length(),
+                strict, mono.data(), mono.length(), first);
+        }();
+        std::vector<float> output;
+        output.reserve(4 * pitch.size());
+        for (const auto& frame : pitch) {
+            output.insert(output.end(), {frame.raw.hz, frame.raw.confidence, frame.selected.hz, frame.selected.confidence});
+        }
+        return output;
+    });
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_pitchline_android_NativeDsp_resynthesize(JNIEnv* env, jobject, jfloatArray input, jint channels, jint rate,
                                                   jint hop, jint origin, jfloatArray f0, jfloatArray cents, jfloatArray formant) {
     return run(env, [&] {

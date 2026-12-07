@@ -30,19 +30,22 @@ data class Preferences(
     val route: AudioRoute = AudioRoute.SYSTEM,
     val highContrast: Boolean = false,
     val theme: AppTheme = AppTheme.DARK,
+    val pitchProfile: PitchProfile = PitchProfile.HIGH,
 ) {
     companion object {
         fun read(context: Context): Preferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE).let {
             Preferences(it.getBoolean("quality", true), it.getInt("buffer", 80),
                 AudioRoute.entries.firstOrNull { route -> route.name == it.getString("route", null) } ?: AudioRoute.SYSTEM,
                 it.getBoolean("contrast", false),
-                AppTheme.entries.firstOrNull { theme -> theme.name == it.getString("theme", null) } ?: AppTheme.DARK)
+                AppTheme.entries.firstOrNull { theme -> theme.name == it.getString("theme", null) } ?: AppTheme.DARK,
+                PitchProfile.entries.firstOrNull { profile -> profile.name == it.getString("pitch_profile", null) } ?: PitchProfile.HIGH)
         }
     }
 
     fun save(context: Context) {
         context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit().putBoolean("quality", highQuality)
-            .putInt("buffer", bufferMs).putString("route", route.name).putBoolean("contrast", highContrast).putString("theme", theme.name).apply()
+            .putInt("buffer", bufferMs).putString("route", route.name).putBoolean("contrast", highContrast)
+            .putString("theme", theme.name).putString("pitch_profile", pitchProfile.name).apply()
     }
 }
 

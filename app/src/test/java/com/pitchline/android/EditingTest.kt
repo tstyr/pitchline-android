@@ -17,14 +17,14 @@ class EditingTest {
         hz[32] = 0f
         hz[33] = 0f
         val analysis = Analysis(480, hz, FloatArray(hz.size) { 0.95f }, floatArrayOf(0.6f), 0f)
-        val note = segment(analysis).single()
+        val note = segment(analysis, 48000).single()
         assertEquals(0, note.start)
         assertEquals(75, note.end)
         assertEquals(0f, analysis.f0[32], 0f)
     }
 
     @Test fun segmentsDetectTheBreathAndKeepTheContinuousCurve() {
-        val notes = segment(analysis)
+        val notes = segment(analysis, 48000)
         assertEquals(listOf(0 until 87, 109 until 200), notes.map { it.start until it.end })
         val target = targetCurve(analysis, notes, 48000)
         assertFalse(target.changed)
@@ -32,8 +32,29 @@ class EditingTest {
         assertEquals(midi(analysis.f0[30]), target.midi[30], 0.001f)
     }
 
+    @Test fun tenMillisecondNotesKeepVibratoAndRequireASustainedChange() {
+        val f0 = FloatArray(100) { i ->
+            frequency(57f + if (i in 22..23) 12f else if (i >= 55) 7f else
+                .68f * sin(i * .01 * 2 * PI * 6).toFloat())
+        }
+        val notes = segment(Analysis(480, f0, FloatArray(100) { .9f }, floatArrayOf(.5f), 0f), 48000)
+        assertEquals(listOf(0 until 55, 55 until 100), notes.map { it.start until it.end })
+    }
+
+    @Test fun decimationPreservesExtremaOnEitherSideOfAnUnvoicedFrame() {
+        val values = floatArrayOf(2f, 8f, 1f, 5f, Float.NaN, 2f, 9f, 6f, 8f, 7f)
+        val indices = mutableListOf<Int>()
+        val starts = mutableListOf<Int>()
+        decimateCurve(0, values.lastIndex, 8, { values[it] }) { index, _, newRun ->
+            indices += index
+            if (newRun) starts += index
+        }
+        assertEquals(listOf(0, 1, 2, 3, 5, 6, 7, 8, 9), indices)
+        assertEquals(listOf(0, 5), starts)
+    }
+
     @Test fun centsDrawingAndStraightenReachTheTargetFedToDsp() {
-        val note = segment(analysis).first()
+        val note = segment(analysis, 48000).first()
         val changes = note.copy(controls = Controls(semitones = 1, cents = 50f, straighten = 1f),
             drawing = listOf(CurvePoint(45, 60f), CurvePoint(53, 61f)))
         val target = targetCurve(analysis, listOf(changes), 48000)
@@ -45,7 +66,7 @@ class EditingTest {
     }
 
     @Test fun originalVibratoPeriodAndDepthAreMeasured() {
-        val note = segment(analysis).first()
+        val note = segment(analysis, 48000).first()
         val measured = requireNotNull(estimateVibrato(note, analysis, 48000))
         assertEquals(5f, measured.rateHz, 0.20f)
         assertEquals(70f, measured.depthCents, 6f)
@@ -63,7 +84,7 @@ class EditingTest {
     }
 
     @Test fun scaleAndUndoRedoRemainDeterministic() {
-        val notes = segment(analysis)
+        val notes = segment(analysis, 48000)
         val history = NoteHistory(notes)
         val changed = listOf(notes.first().copy(controls = Controls(cents = 50f)), notes.last())
         val updated = history.edit(notes, changed)

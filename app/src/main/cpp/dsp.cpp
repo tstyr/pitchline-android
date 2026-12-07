@@ -266,6 +266,113 @@ std::vector<PitchEstimate> trackPitch(const float* audio, int frames, int channe
     return output;
 }
 
+std::vector<PitchEstimate> trackSalience(const float* salience, const float* overlap, int overlapFrames,
+                                       const float* rms, int frames, bool strict, const float* mono, int samples, int first) {
+    constexpr int states = 5;
+    constexpr float missing = 1e6f;
+    struct Candidate {
+        float cents = 0;
+        float score = 0;
+    };
+    const auto decode = [](const float* activations, int peak) {
+        float weight = 0, sum = 0;
+        for (int offset = -4; offset <= 4; ++offset) {
+            const int bin = std::clamp(peak + offset, 0, rmvpeBins - 1);
+            const float activation = std::max(0.f, activations[bin]);
+            weight += activation;
+            sum += activation * bin;
+        }
+        return Candidate{1997.3794f + 20 * (weight > 0 ? sum / weight : peak), activations[peak]};
+    };
+    const auto pitch = [](Candidate candidate, float minimum) -> Pitch {
+        return {candidate.score >= minimum ? 10 * std::exp2(candidate.cents / 1200) : 0, candidate.score};
+    };
+    std::vector<PitchEstimate> result(frames);
+    if (frames == 0) return result;
+    // Strong periodicity can recover weak model activations for a known isolated vocal.
+    // Leave it disabled for a mix, where a pitched instrument is also periodic.
+    const auto periodic = mono ? trackPitch(mono, samples, 1, 16000, 160, first, frames, true)
+                               : std::vector<PitchEstimate>{};
+    std::vector<std::array<Candidate, states>> candidates(frames);
+    std::vector<std::array<int, states>> history(frames);
+    std::array<float, states> costs{}, next{};
+    for (int frame = 0; frame < frames; ++frame) {
+        const auto* raw = salience + frame * rmvpeBins;
+        const int peak = std::max_element(raw, raw + rmvpeBins) - raw;
+        result[frame].raw = pitch(decode(raw, peak), 0.12f);
+        std::array<float, rmvpeBins> mixed;
+        const float* scores = raw;
+        if (frame < overlapFrames) {
+            const auto* earlier = overlap + frame * rmvpeBins;
+            const float weight = (frame + 0.5f) / overlapFrames;
+            for (int bin = 0; bin < rmvpeBins; ++bin) mixed[bin] = earlier[bin] + weight * (raw[bin] - earlier[bin]);
+            scores = mixed.data();
+        }
+        auto& row = candidates[frame];
+        const auto add = [&](Candidate candidate) {
+            for (int slot = 1; slot < states; ++slot) {
+                if (candidate.score > row[slot].score) {
+                    for (int tail = states - 1; tail > slot; --tail) row[tail] = row[tail - 1];
+                    row[slot] = candidate;
+                    break;
+                }
+            }
+        };
+        for (int bin = 0; bin < rmvpeBins; ++bin) {
+            if (scores[bin] < 0.16f || (bin > 0 && scores[bin - 1] >= scores[bin]) ||
+                (bin + 1 < rmvpeBins && scores[bin + 1] > scores[bin])) continue;
+            add(decode(scores, bin));
+        }
+        if (!periodic.empty() && row[1].score < 0.41f && frame >= 2 && frame + 2 < frames) {
+            const auto center = periodic[frame].selected;
+            const auto begin = periodic.begin() + frame - 2;
+            if (center.hz > 0 && std::all_of(begin, begin + 5, [&](const PitchEstimate& item) {
+                const auto point = item.selected;
+                return point.confidence >= 0.97f && point.hz > 0 && std::abs(std::log2(point.hz / center.hz)) <= 0.075f;
+            })) {
+                add({1200 * std::log2(center.hz / 10), 0.53f});
+            }
+        }
+        const float power = std::max(rms[frame], frame > 0 ? rms[frame - 1] : 0.f);
+        const float threshold = (strict ? 0.39f : 0.37f) + (power < 0.00012f ? 0.08f : 0.f);
+        for (int state = 0; state < states; ++state) {
+            auto& predecessor = history[frame][state];
+            if (state != 0 && (power < 0.000012f || row[state].score == 0)) {
+                next[state] = missing;
+                continue;
+            }
+            const float emission = state == 0 ? 0 : threshold - row[state].score;
+            if (frame == 0) {
+                next[state] = emission;
+                continue;
+            }
+            next[state] = missing;
+            for (int previous = 0; previous < states; ++previous) {
+                float transition = 0;
+                if ((previous == 0) != (state == 0)) {
+                    transition = 0.14f;
+                } else if (state != 0) {
+                    const float jump = std::abs(row[state].cents - candidates[frame - 1][previous].cents);
+                    transition = std::min(0.38f, std::max(0.f, jump - 75) * 0.00048f);
+                    if (jump > 1060 && jump < 1340) transition += strict ? 0.26f : 0.22f;
+                }
+                const float cost = costs[previous] + transition + emission;
+                if (cost < next[state]) {
+                    next[state] = cost;
+                    predecessor = previous;
+                }
+            }
+        }
+        costs = next;
+    }
+    int state = std::min_element(costs.begin(), costs.end()) - costs.begin();
+    for (int frame = frames - 1; frame >= 0; --frame) {
+        if (state != 0) result[frame].selected = pitch(candidates[frame][state], 0.16f);
+        state = history[frame][state];
+    }
+    return result;
+}
+
 std::vector<float> resynthesize(const float* audio, int frames, int channels, int rate, int hop,
                                 int origin, const float* f0, const float* cents, const float* formant, int count) {
     std::vector<float> out(audio, audio + frames * channels);
