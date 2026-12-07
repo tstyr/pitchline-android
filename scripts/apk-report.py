@@ -11,6 +11,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("apk", type=Path)
 parser.add_argument("--compact", action="store_true")
 parser.add_argument("--arm64", action="store_true")
+parser.add_argument("--rmvpe", action="store_true", help="Verify the optional embedded RMVPE and license files")
 args = parser.parse_args()
 with zipfile.ZipFile(args.apk) as archive:
     entries = archive.infolist()
@@ -19,7 +20,19 @@ with zipfile.ZipFile(args.apk) as archive:
     if args.compact:
         assert native and dex, "Missing native libraries or DEX"
         assert all(e.compress_type == zipfile.ZIP_DEFLATED for e in native + dex), "Native libraries and DEX must be compressed"
-        assert args.apk.stat().st_size < 15_000_000, "Compact APK exceeds 15 MB size budget"
+        if not args.rmvpe:
+            assert args.apk.stat().st_size < 15_000_000, "Compact APK exceeds 15 MB size budget"
+    bundled_rmvpe = "assets/optional-models/rmvpe-scicom-v1.onnx"
+    if args.rmvpe:
+        assert archive.getinfo(bundled_rmvpe).file_size == 185_845_903, "Unexpected RMVPE size"
+        assert all(archive.getinfo(f"assets/licenses/{name}").file_size > 0 for name in
+                   ("RMVPE-ONNX.txt", "RMVPE-original.txt")), "Missing RMVPE license"
+        with archive.open(bundled_rmvpe) as model:
+            assert hashlib.file_digest(model, "sha256").hexdigest() == (
+                "648e1a7bf3795f39498841d35c2a100ab4997c045e7d5ed555b02aef0f3dfa32"
+            ), "Unexpected RMVPE checksum"
+    elif args.compact:
+        assert bundled_rmvpe not in archive.namelist(), "Compact download must stay model-free"
     if args.arm64:
         assert {e.filename.split('/')[1] for e in native} == {"arm64-v8a"}, "Expected ARM64 only"
         for entry in native:
@@ -33,8 +46,9 @@ with zipfile.ZipFile(args.apk) as archive:
                     file_offset, address = struct.unpack_from("<QQ", elf, header + 8)
                     alignment = struct.unpack_from("<Q", elf, header + 48)[0]
                     assert alignment >= 16384 and file_offset % 16384 == address % 16384, f"Not 16 KiB aligned: {entry.filename}"
-    report = {"apk": args.apk.name, "bytes": args.apk.stat().st_size,
-              "sha256": hashlib.sha256(args.apk.read_bytes()).hexdigest()}
+    with args.apk.open("rb") as apk:
+        report = {"apk": args.apk.name, "bytes": args.apk.stat().st_size,
+                  "sha256": hashlib.file_digest(apk, "sha256").hexdigest(), "rmvpe_bundled": args.rmvpe}
     for label, group in (("native", native), ("dex", dex)):
         report[label] = {"raw_bytes": sum(e.file_size for e in group),
                          "packed_bytes": sum(e.compress_size for e in group),

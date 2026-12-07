@@ -65,7 +65,14 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Build device tests
-        run: ./gradlew --no-daemon -PpitchlineEmulator -PpitchlineTestBuildType=compact :app:assembleCompact :app:assembleCompactAndroidTest
+        shell: bash
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            scripts/fetch-rmvpe.sh "$RUNNER_TEMP/pitchline-offline-assets"
+            args+=("-PpitchlineOfflineAssets=$RUNNER_TEMP/pitchline-offline-assets")
+          fi
+          ./gradlew --no-daemon -PpitchlineEmulator -PpitchlineTestBuildType=compact "${args[@]}" :app:assembleCompact :app:assembleCompactAndroidTest
       - uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: '37.0'
@@ -130,39 +137,68 @@ jobs:
             printf '%s' "$PITCHLINE_KEYSTORE_BASE64" | base64 --decode > "$PITCHLINE_KEYSTORE"
             ./gradlew --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
             apk="Pitchline-v${PITCHLINE_VERSION}-arm64.apk"
-            cp app/build/outputs/apk/release/app-release.apk "$apk"
+            offline="Pitchline-v${PITCHLINE_VERSION}-arm64-offline.apk"
+            variant=Release
+            output=app/build/outputs/apk/release/app-release.apk
             echo "debug=false" >> "$GITHUB_OUTPUT"
           else
             ./gradlew --no-daemon :app:assembleCompact
             apk="Pitchline-v${PITCHLINE_VERSION}-arm64-debug.apk"
-            cp app/build/outputs/apk/compact/app-compact.apk "$apk"
+            offline="Pitchline-v${PITCHLINE_VERSION}-arm64-offline-debug.apk"
+            variant=Compact
+            output=app/build/outputs/apk/compact/app-compact.apk
             echo "debug=true" >> "$GITHUB_OUTPUT"
           fi
+          cp "$output" "$apk"
+          scripts/fetch-rmvpe.sh "$RUNNER_TEMP/pitchline-offline-assets"
+          ./gradlew --no-daemon ":app:assemble$variant" "-PpitchlineOfflineAssets=$RUNNER_TEMP/pitchline-offline-assets"
+          cp "$output" "$offline"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$offline"
           python3 scripts/apk-report.py "$apk" --compact --arm64 > "$apk.report.json"
+          python3 scripts/apk-report.py "$offline" --compact --arm64 --rmvpe > "$offline.report.json"
           sha256sum "$apk" > "$apk.sha256"
+          sha256sum "$offline" > "$offline.sha256"
           echo "apk=$apk" >> "$GITHUB_OUTPUT"
-      - name: Publish APK
+          echo "offline=$offline" >> "$GITHUB_OUTPUT"
+      - name: Publish APKs
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           APK: ${{ steps.build-apk.outputs.apk }}
+          OFFLINE_APK: ${{ steps.build-apk.outputs.offline }}
           DEBUG_APK: ${{ steps.build-apk.outputs.debug }}
         run: |
           set -euo pipefail
+          args=()
+          title="Pitchline $GITHUB_REF_NAME"
+          archive="$RUNNER_TEMP/release-notes.md"
           if [[ "$DEBUG_APK" == true ]]; then
-            printf '%s\n' 'テスト用 Debug APK（ARM64、R8・リソース縮小済み）です。配布用の署名キーは未設定です。' \
-              'Android 8.0 以降のインストール許可をブラウザに付与して APK をインストールしてください。' \
-              '分離モデルは初回に各約34 MiBを追加取得し SHA-256 を検証します。' \
-              'Galaxy S26 実機および ARM64 Android 17 での動作・音質・発熱は未検証です。' \
-              'Debug 署名鍵は実行ごとに変わります。以前の Debug 版との更新に失敗する場合は、プロジェクトを保持したまま更新する手段はありません。アンインストールすると保存データが失われます。' \
-              '' "APK 直接ダウンロード: https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$APK" > "$RUNNER_TEMP/release-notes.md"
-            gh release create "$GITHUB_REF_NAME" "$APK" "$APK.sha256" --verify-tag --prerelease \
-              --title "Pitchline $GITHUB_REF_NAME (Debug)" --notes-file "$RUNNER_TEMP/release-notes.md"
+            args+=(--prerelease)
+            title="$title (Debug)"
+            cat > "$archive" <<'EOF'
+          テスト配布用の Debug 署名です。既存版と署名が異なる場合は、更新前にプロジェクトを ZIP バックアップしてください。
+          EOF
           else
-            gh release create "$GITHUB_REF_NAME" "$APK" "$APK.sha256" --verify-tag \
-              --title "Pitchline $GITHUB_REF_NAME" --generate-notes
+            : > "$archive"
           fi
+          cat >> "$archive" <<EOF
+
+          RMVPEの10 ms解析をエディターの既定にし、候補追跡、無声判定、チャンク境界を改善しました。設定から高速YINとHQ分離付きの最高精度も選べます。
+
+          - [軽量 APK](https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$APK) で RMVPE を使う場合は設定からモデルを取得します。
+          - [RMVPE 同梱 APK](https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$OFFLINE_APK) は音程解析モデルを機内モードで展開・使用できます。
+          - Open-Unmix の分離モデルはどちらも初回に別途取得します。
+          - ARM64、Android 9 以降。GitHub Actions の Android エミュレーターでテスト済みです。
+          - [精度・測定条件と既知の問題](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/PITCH_ACCURACY_REPORT.md)
+
+          SHA-256
+          \`\`\`
+          $(cat "$APK.sha256" "$OFFLINE_APK.sha256")
+          \`\`\`
+          EOF
+          gh release create "$GITHUB_REF_NAME" "$APK" "$APK.sha256" "$OFFLINE_APK" "$OFFLINE_APK.sha256" --verify-tag \
+            "${args[@]}" --title "$title" --notes-file "$archive"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

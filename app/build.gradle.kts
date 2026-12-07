@@ -56,6 +56,13 @@ android {
     testBuildType = providers.gradleProperty("pitchlineTestBuildType").orElse("debug").get()
 
     buildFeatures { compose = true }
+    providers.gradleProperty("pitchlineOfflineAssets").orNull?.let { directory ->
+        val assets = file(directory)
+        require(assets.resolve("optional-models/rmvpe-scicom-v1.onnx").length() == 185_845_903L) {
+            "Verified RMVPE assets are required. Run scripts/fetch-rmvpe.sh."
+        }
+        sourceSets.getByName("main").assets.srcDir(assets)
+    }
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
